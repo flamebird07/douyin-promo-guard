@@ -194,6 +194,13 @@ function fmtTime(iso) {
   if (isNaN(d.getTime())) return '—';
   return d.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
 }
+// Cookie 到期时间（epoch ms；null/非法 = 会话型，浏览器关闭即失效）
+function fmtCookieExpire(ms) {
+  if (ms == null || !isFinite(Number(ms)) || Number(ms) <= 0) return '会话型（无固定到期）';
+  var d = new Date(Number(ms));
+  if (isNaN(d.getTime())) return '会话型（无固定到期）';
+  return d.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + ' 到期';
+}
 function adBadge(st) {
   var map = { on: ['开启', 'on'], off: ['暂停', 'off'], mixed: ['混合', 'mixed'], unknown: ['未知', 'unknown'] };
   var m = map[st] || map.unknown;
@@ -350,6 +357,12 @@ function renderShops(rows) {
       cBadge.className = 'badge ' + (ci.expired ? 'unknown' : 'on');
       cBadge.textContent = ci.expired ? '已过期' : '有效';
       tdCookie.appendChild(cBadge);
+      // 到期时间（只读元信息）：取本店抖站 Cookie 的最晚 expires；会话型 Cookie 无到期时间。
+      var cExp = document.createElement('div');
+      cExp.className = 'muted';
+      cExp.style.fontSize = '11px';
+      cExp.textContent = fmtCookieExpire(ci.maxExpires);
+      tdCookie.appendChild(cExp);
       if (ci.readOnly === true) {
         var cRo = document.createElement('div');
         cRo.className = 'muted';

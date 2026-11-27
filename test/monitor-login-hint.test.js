@@ -250,5 +250,8 @@ test('主控制页渲染：会话失效徽标 / 红色当前动作 / requiresLog
       page.body.includes("actBusy = s.activity && s.activity !== '空闲' && !s.requiresLogin"),
       '忙碌判定排除登录失效'
     );
+    // Cookie 列同时给出到期时间（会话型兜底文案），不再只显示「有效/已过期」。
+    assert.ok(page.body.includes('fmtCookieExpire(ci.maxExpires)'), 'Cookie 列渲染到期时间');
+    assert.ok(page.body.includes('会话型（无固定到期）'), '会话型 Cookie 有兜底文案');
   });
 });

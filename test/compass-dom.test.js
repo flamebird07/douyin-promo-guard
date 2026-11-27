@@ -17,7 +17,7 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
 const { launchTestBrowser } = require('./helpers/browser'); // MAC-2：测试浏览器统一解析（env 覆盖/平台默认）
-const { extractOrderValueInPage } = require('../src/adapters/compass-order-reader');
+const { extractOrderValueInPage, collectOrderPageFactsInPage } = require('../src/adapters/compass-order-reader');
 
 /** 基于实测 DOM 证据（2026-09-13）构造经营概况指标卡 fixture。 */
 function buildPage({ orderCard, tabsHtml }) {
@@ -143,4 +143,76 @@ test('更新时间归属：容器内无时间戳 → null（不用其他区块�
     .replace('</body>', '<div class="other-block">看流量 2026/09/13 09:39:29</div></body>'));
   assert.strictEqual(r.code, 'ok');
   assert.strictEqual(r.overviewTimestamp, null, '其他区块的时间戳不得采集');
+});
+
+// ── 卡点现场事实采集（2026-11-27）：与生产卡点诊断调用同一个页面函数 ───────
+
+async function facts(html, extra = {}) {
+  await page.setContent(html, { waitUntil: 'load' });
+  return page.evaluate(collectOrderPageFactsInPage, { ...PROBE_ARGS, ...extra });
+}
+
+test('卡点事实：正常页面（deep=false，成功路径基线）→ 节点集含 pay_cnt、双口径选中、不采集正文', async () => {
+  const f = await facts(buildPage({ orderCard: buildCard({ valueText: '26' }), tabsHtml: TABS_BOTH_ACTIVE }), { deep: false });
+  assert.deepStrictEqual(f.errors, [], '任何单项都不得抛出');
+  assert.deepStrictEqual(f.indexNodes.map((n) => n.uuid), ['pay_cnt']);
+  assert.strictEqual(f.indexNodes[0].label, '成交订单数');
+  assert.strictEqual(f.indexNodes[0].visible, true);
+  assert.strictEqual(f.tabs.realtime.found, true);
+  assert.strictEqual(f.tabs.realtime.active, true, 'span → tab-btn → tab(-active) 祖先链同提取函数口径');
+  assert.strictEqual(f.tabs.saleAll.found, true);
+  assert.strictEqual(f.tabs.saleAll.active, true);
+  assert.strictEqual(f.bodyTextHead, undefined, 'deep=false 不采集页面正文');
+  assert.strictEqual(f.stateMarkers, undefined);
+});
+
+test('卡点事实：uuid 属性被改名 → 节点集不含 pay_cnt、属性名清单暴露改名、经营概况祖先文本留痕', async () => {
+  const html = buildPage({
+    orderCard: buildCard({ valueText: '26' }).replace('data-index-uuid="pay_cnt"', 'data-index-id="pay_cnt"'),
+    tabsHtml: TABS_BOTH_ACTIVE,
+  });
+  assert.strictEqual((await probe(html)).code, 'no_uuid_element', '场景确认：提取函数确实找不到 pay_cnt');
+  const f = await facts(html);
+  assert.deepStrictEqual(f.errors, []);
+  assert.strictEqual(f.indexNodeCount, 0);
+  assert.ok(f.attrNames.includes('data-index-id'), `属性名清单须暴露改名：${JSON.stringify(f.attrNames)}`);
+  assert.ok(!f.attrNames.includes('data-index-uuid'));
+  assert.strictEqual(f.overviewTitleFound, true);
+  assert.ok(f.overviewAncestors.some((a) => /成交订单数/.test(a.textHead)), '祖先文本须留下卡片区实际内容');
+  assert.ok(f.bodyTextHead.includes('经营概况'));
+});
+
+test('卡点事实：指标卡片加载态（可见骨架块、无指标节点）→ class 状态标记命中、指标卡数为 0', async () => {
+  const f = await facts(buildPage({ orderCard: '<div class="aurora-skeleton aurora-skeleton-item" style="width:120px;height:16px"></div>', tabsHtml: TABS_BOTH_ACTIVE }));
+  assert.deepStrictEqual(f.errors, []);
+  assert.strictEqual(f.indexNodeCount, 0);
+  assert.deepStrictEqual(f.dataCards, []);
+  assert.ok(f.stateMarkers.some((m) => /skeleton/.test(m.cls)), `骨架类名须被记为状态标记：${JSON.stringify(f.stateMarkers)}`);
+  assert.ok(f.overviewAncestors.some((a) => /经营概况/.test(a.textHead) && a.textLen > 4), '标题以外还有内容的祖先须留痕');
+});
+
+test('卡点事实：卡片区失败态文案 → 状态标记留下原文', async () => {
+  const f = await facts(buildPage({
+    orderCard: '<div class="aurora-data-card-card-item"><div class="aurora-data-card-title">成交订单数</div><div class="empty-text">加载失败，请重试</div></div>',
+    tabsHtml: TABS_BOTH_ACTIVE,
+  }));
+  assert.deepStrictEqual(f.errors, []);
+  assert.ok(f.stateMarkers.some((m) => /加载失败，请重试/.test(m.text)), `失败态文案须被记为状态标记：${JSON.stringify(f.stateMarkers)}`);
+  assert.ok(f.overviewAncestors.some((a) => /加载失败，请重试/.test(a.textHead)), '卡片容器文本须留下失败态原文');
+  assert.strictEqual(f.dataCards.length, 1);
+  assert.strictEqual(f.dataCards[0].uuid, null, '无 uuid 节点时如实为 null');
+  assert.strictEqual(f.dataCards[0].valueMain, '', '无当前值节点时不编造数值');
+});
+
+test('卡点事实：可见浮层/店名被记录，隐藏浮层不计；口径未选中如实暴露', async () => {
+  const html = buildPage({ orderCard: buildCard({ valueText: '17' }), tabsHtml: TABS_SALE_NOT_ALL })
+    .replace('</body>', '<div class="index_userName-abc">测试店铺</div><div class="aurora-modal-wrap" role="dialog">引导浮层</div><div class="aurora-modal-wrap" style="display:none">隐藏弹窗</div></body>');
+  const f = await facts(html);
+  assert.deepStrictEqual(f.errors, []);
+  assert.deepStrictEqual(f.userNames, ['测试店铺']);
+  assert.deepStrictEqual(f.dialogs.map((d) => d.text), ['引导浮层'], '隐藏弹窗不得计入');
+  assert.strictEqual(f.loginVisible, false);
+  assert.strictEqual(f.tabs.realtime.active, true);
+  assert.strictEqual(f.tabs.saleAll.found, true);
+  assert.strictEqual(f.tabs.saleAll.active, false, '全店未选中须如实暴露');
 });

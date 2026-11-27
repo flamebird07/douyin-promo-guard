@@ -337,7 +337,15 @@ function renderShops(rows) {
     // Cookie 登录文件状态（只读元信息：是否找到/是否过期；绝不展示 Cookie 内容）
     var tdCookie = document.createElement('td');
     var ci = s.cookieInfo || null;
-    if (ci && ci.found) {
+    if (s.requiresLogin) {
+      // 2026-11-27：平台已不认本店登录会话（读取时停在登录页）。文件时间戳未过期不等于能登录，
+      // 此时不得再显示绿色「有效」。
+      var cDead = document.createElement('span');
+      cDead.className = 'badge unknown';
+      cDead.title = s.readHint || '登录已失效，请重新登录';
+      cDead.textContent = '会话失效';
+      tdCookie.appendChild(cDead);
+    } else if (ci && ci.found) {
       var cBadge = document.createElement('span');
       cBadge.className = 'badge ' + (ci.expired ? 'unknown' : 'on');
       cBadge.textContent = ci.expired ? '已过期' : '有效';
@@ -392,11 +400,15 @@ function renderShops(rows) {
       pSmall.textContent = '默认';
       tdPlans.appendChild(pSmall);
     }
-    // 当前动作列（2026-11-20）：引擎租约在途文本（巡查/读取/开启/登录接管），无在途即「空闲」
+    // 当前动作列（2026-11-20）：引擎租约在途文本（巡查/读取/开启/登录接管），无在途即「空闲」；
+    // 登录失效（2026-11-27）：红色具体文案 + 原因提示，不以「空闲」掩盖需要重新登录
     var tdAct = document.createElement('td');
-    var actBusy = s.activity && s.activity !== '空闲';
+    var actBusy = s.activity && s.activity !== '空闲' && !s.requiresLogin;
     tdAct.textContent = s.activity || '空闲';
-    if (actBusy) {
+    if (s.requiresLogin) {
+      tdAct.style.color = '#b42318';
+      tdAct.title = s.readHint || '登录已失效，请重新登录';
+    } else if (actBusy) {
       tdAct.style.color = '#1a7f37';
       tdAct.style.fontWeight = 'bold';
     }

@@ -501,3 +501,40 @@ test('predispatch discovery retries survive restart and never replay an unresolv
   assert.equal(spy.calls.runPlan.length, 2);
   assert.equal(readJson(ledger).days[DATE].shops.jin.entries[1].status, 'unknown');
 });
+
+test('2026-11-27：非可重试类失败（登录失效）与 failed 在每个补发 tick 都重试；unknown 条目仍不重放', async t => {
+  const shops = [
+    { id: 'min', name: '敏敏高定私服', cookieFile: '敏敏高定私服', accountId: null, targetRoi: 13 },
+    { id: 'jin', name: '瑾漂亮潮流服饰', cookieFile: '瑾漂亮潮流服饰', accountId: null },
+    { id: 'js', name: '简尚衣橱优品店', cookieFile: '简尚衣橱优品店', accountId: '980001' },
+  ];
+  const env = makeEnv(shops, { plansPerShopPerDay: 1 });
+  t.after(() => fs.rmSync(env.root, { recursive: true, force: true }));
+  env.writeCfg();
+  const ledger = path.join(env.dataDir, 'ledger.json');
+  const authErr = 'discovery-open-failed:登录失效：抖店页面在 15 次有界收敛（上限 45s）后仍命中登录页地址或可见登录控件/表单（当前 https://fxg.jinritemai.com/login/common）；未见登录正证据，按导航事实处理';
+  writeJson(ledger, { version: 1, days: { [DATE]: { shops: {
+    min: { status: 'blocked', plans: 0, error: 'account-discovery:' + authErr, entries: {} },
+    jin: { status: 'blocked', plans: 0, error: 'account-discovery:' + authErr, entries: { 1: { planNumber: 1, status: 'unknown', reason: 'seed-unknown' } } },
+    js: { status: 'failed', plans: 0, error: 'failed:simulated-single-shop-failure', entries: { 1: { planNumber: 1, status: 'failed', reason: 'simulated-single-shop-failure' } } },
+  } } } });
+  const spy = makeSpyDeps({});
+  const clock = { ms: T0 };
+  const runner = makeRunner(env, spy, clock);
+
+  // 第 1 tick：敏敏（登录失效 blocked）与简尚（failed）都被重试并发布成功；瑾（unknown 条目）零重放。
+  await runner.tick();
+  assert.equal(byShop(spy, '敏敏高定私服').length, 1, '登录失效 blocked 必须重试');
+  assert.equal(byShop(spy, '简尚衣橱优品店').length, 1, 'failed 必须重试');
+  assert.equal(byShop(spy, '瑾漂亮潮流服饰').length, 0, 'unknown 疑似已发布条目绝不重放');
+  const after = readJson(ledger).days[DATE].shops;
+  assert.equal(after.min.entries[1].status, 'success');
+  assert.equal(after.min.plans, 1);
+  assert.equal(after.js.entries[1].status, 'success');
+  assert.equal(after.jin.entries[1].status, 'unknown');
+
+  // 第 2 tick：已满份，绝不重发。
+  await runner.tick();
+  assert.equal(byShop(spy, '敏敏高定私服').length, 1);
+  assert.equal(byShop(spy, '简尚衣橱优品店').length, 1);
+});

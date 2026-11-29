@@ -497,6 +497,18 @@ test('R123 stale SPA (46 rows, no same-name row) refreshes once, then 47-row exa
   assert.equal(outcome.planId, '1879276940967959');
 });
 
+test('complete paused management row confirms publication but keeps the actual delivery status', () => {
+  const accountId = wf.BUSINESS.accountId;
+  const row = { found: true, uniqueRow: true, accountId, ...completeRow({ status: '已暂停', productCount: 5 }) };
+  const expected = { planName: PLAN_NAME, accountId, existingPlanIds: [], productsPerPlan: 5, roi: 15, dailyBudget: 300 };
+  assert.deepEqual(wf.classifyPublishOutcome(row, expected), {
+    outcome: 'success', reason: null, planId: row.planId, status: '已暂停',
+  });
+  assert.equal(wf.classifyPublishOutcome({ ...row, dailyBudget: null }, expected).outcome, 'unknown');
+  assert.equal(wf.classifyPublishOutcome({ ...row, status: '未投放' }, expected).outcome, 'unknown');
+  assert.equal(wf.classifyPublishOutcome(row, { ...expected, existingPlanIds: [row.planId] }).outcome, 'unknown');
+});
+
 test('R123 refreshed row is still refused for old id / wrong shop / fuzzy name / missing field / other params', async () => {
   const cases = [
     ['old-id', completeRow({ planId: '1879276940967958' }), { existingPlanIds: ['1879276940967958'] }, 'plan-id-not-new'],

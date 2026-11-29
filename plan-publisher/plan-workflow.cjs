@@ -945,7 +945,8 @@ function classifyPublishOutcome(readback, expected) {
   if (Number(rb.dailyBudget) !== expBudget) failures.push('budget=' + rb.dailyBudget);
   if (rb.commissionIncluded !== true) failures.push('commission=' + rb.commissionIncluded);
   const FAILED_STATUS = ['已拒绝', '已终止', '已删除', '创建失败', '发布失败'];
-  const LIVE_STATUS = ['投放中', '审核中', '预算不足'];
+  // 发布结果与投放状态独立：字段一致的已暂停计划依然有可核验的发布凭据。
+  const PUBLISHED_STATUS = ['投放中', '审核中', '预算不足', '已暂停'];
   if (rb.status && FAILED_STATUS.includes(rb.status)) {
     return { outcome: 'failed', reason: 'status=' + rb.status, planId: rb.planId || null };
   }
@@ -953,7 +954,7 @@ function classifyPublishOutcome(readback, expected) {
   if (failures.length > 0) {
     return { outcome: 'unknown', reason: 'field-mismatch:' + failures.join(','), planId: rb.planId || null };
   }
-  if (!rb.status || !LIVE_STATUS.includes(rb.status)) {
+  if (!rb.status || !PUBLISHED_STATUS.includes(rb.status)) {
     return { outcome: 'unknown', reason: 'status-unrecognized:' + (rb.status || 'none'), planId: rb.planId || null };
   }
   return { outcome: 'success', reason: null, planId: rb.planId ? String(rb.planId) : null, status: rb.status };

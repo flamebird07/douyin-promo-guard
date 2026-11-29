@@ -481,14 +481,13 @@ function renderShops(rows) {
       var pubMain = document.createElement('div');
       var okN = Number(pp.success) || 0;
       var tgt = pp.target != null ? pp.target : '—';
-      pubMain.textContent = pp.restToday ? '今日停发一天' : okN + '/' + tgt + ' 份';
-      if (pp.target != null && okN >= pp.target) pubMain.className = 'ok';
+      pubMain.textContent = pp.restToday ? '今日停发' : '今日已确认发布 ' + okN + '/' + tgt + ' 份';
+      if (!pp.restToday && pp.target != null && okN >= pp.target) pubMain.className = 'ok';
       tdPub.appendChild(pubMain);
-      var rest = pp.restToday || pp.restTomorrow;
-      if (rest) {
-        var restLine = document.createElement('div');
-        restLine.textContent = rest.restDate + ' 停发 · 商品目录已到第 ' + rest.page + ' 页';
-        tdPub.appendChild(restLine);
+      if (pp.restToday) {
+        var restTodayLine = document.createElement('div');
+        restTodayLine.textContent = '停发原因：上次商品目录扫描到末页（第 ' + pp.restToday.page + ' 页）';
+        tdPub.appendChild(restTodayLine);
       }
       if (pp.readError) {
         var errorLine = document.createElement('div');
@@ -501,7 +500,7 @@ function renderShops(rows) {
         tdPub.appendChild(idLine);
       }
       if (pp.lastStatus) {
-        var stWord = { success: '成功', unknown: '未知（不重放）', failed: '失败', 'failed-permanent': '失败（封存）', unsubmitted: '待重试', 'in-progress': '进行中', in_progress: '进行中', 'preparation-stopped': '已收口', preparation_stopped: '已收口' }[pp.lastStatus] || pp.lastStatus;
+        var stWord = { success: '成功', unknown: '发布结果待核验（不自动重发）', failed: '失败', 'failed-permanent': '失败（封存）', unsubmitted: '待重试', 'in-progress': '进行中', in_progress: '进行中', 'preparation-stopped': '已收口', preparation_stopped: '已收口' }[pp.lastStatus] || pp.lastStatus;
         var pubLine = document.createElement('div');
         pubLine.style.fontSize = '11px';
         if (pp.lastStatus === 'success') pubLine.className = 'ok';
@@ -512,7 +511,7 @@ function renderShops(rows) {
           var d = new Date(String(pp.lastAt));
           if (!isNaN(d.getTime())) when = new Date(d.getTime() + 8 * 3600 * 1000).toISOString().slice(5, 16).replace('T', ' ');
         }
-        pubLine.textContent = '最近一份：' + stWord + (when ? ' · ' + when : '');
+        pubLine.textContent = '今日最近一份：' + stWord + (when ? ' · ' + when : '');
         tdPub.appendChild(pubLine);
         if (pp.reason) {
           var reasonMap = {
@@ -520,6 +519,10 @@ function renderShops(rows) {
             'catalog-response-json-unparseable': '商品目录接口响应异常',
             'catalog-http-status-not-200': '商品目录接口状态异常',
             'scheduled-shop-missing': '发布配置缺该店',
+            'management-row-or-required-fields-timeout': '发布后管理页回读超时，未能确认计划或必填字段',
+            'catalog-exhausted-all-unbindable': '已到商品目录末页，本轮未找到可绑定商品',
+            'catalog-exhausted-or-safe-pagination-boundary': '选品已到目录末页或无法安全继续翻页',
+            'below-20-last-page-not-reached': '已选商品不足 20 件，尚未确认翻到目录末页',
           };
           var friendly = reasonMap[String(pp.reason)] || null;
           if (!friendly) {
@@ -532,6 +535,11 @@ function renderShops(rows) {
           pubReason.textContent = '卡点：' + (friendly || String(pp.reason).slice(0, 60));
           tdPub.appendChild(pubReason);
         }
+      }
+      if (pp.restTomorrow) {
+        var restTomorrowLine = document.createElement('div');
+        restTomorrowLine.textContent = '明日停发（' + pp.restTomorrow.restDate + '）：商品目录已扫描到末页（第 ' + pp.restTomorrow.page + ' 页）';
+        tdPub.appendChild(restTomorrowLine);
       }
     }
     var td8 = document.createElement('td');

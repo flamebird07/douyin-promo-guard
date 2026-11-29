@@ -198,6 +198,20 @@ function hasInProgress(rec) {
   return false;
 }
 
+/** 当日"从未发布"证明（2026-11-27 重试门）：条目只允许失败/零消费准备态，且无任何消费或
+ *  确认痕迹（planId/confirmationId/manifestHash/nonce/frozen）。未知（可能已发）、在途、
+ *  成功一律 false——重试绝不放行疑似已发布的一份。 */
+function provenNoPublicationRecord(rec) {
+  if (!rec || !rec.entries || typeof rec.entries !== 'object' || Array.isArray(rec.entries)) return false;
+  if (rec.frozen === true || rec.confirmationId != null || rec.nonce != null) return false;
+  return Object.keys(rec.entries).every((key) => {
+    const e = rec.entries[key];
+    if (!e || typeof e !== 'object') return false;
+    if (e.planId != null || e.confirmationId != null || e.manifestHash != null || e.nonce != null || e.frozen === true) return false;
+    return e.status === 'failed' || e.status === 'preparation-stopped' || e.status === 'unsubmitted';
+  });
+}
+
 // These failures occurred during navigation, before the scheduler wrote a dispatch entry.
 function isRetryableDiscoveryError(error) {
   const prefix = 'account-discovery:discovery-open-failed:';
@@ -702,10 +716,17 @@ function createScheduler(opts = {}) {
       const shopId = String(s.id != null ? s.id : s.name);
       const limit = resolveShopPlansPerDay(s, cfg.plansPerShopPerDay);
       const rec = dayRec[shopId];
-      return rec && (rec.catalogRestDate === date || rec.plans >= limit
-        || rec.status === 'failed' || rec.status === 'unknown'
-        || rec.status === 'failed-permanent'
-        || (rec.status === 'blocked' && !canRetryDiscovery(rec, maxUnsubmittedRetries)));
+      if (!rec) return false;
+      if (rec.catalogRestDate === date || rec.plans >= limit || rec.status === 'success') return true;
+      // 疑似已发布/在途：noReplay 封存，本日不再派发 → 视为完成。
+      if (rec.status === 'unknown' || hasInProgress(rec)) return true;
+      // 2026-11-27：failed/blocked/failed-permanent 只要仍具备"从未发布"证明，就会在每个
+      // 补发 tick 重试 → 本日不算完成（nextRunAt 保持"立即补检查"）。
+      if (rec.status === 'failed' || rec.status === 'blocked' || rec.status === 'failed-permanent') {
+        return !provenNoPublicationRecord(rec);
+      }
+      // pending/unsubmitted/partial 等：仍有派发或重试机会。
+      return false;
     });
   }
 
@@ -828,13 +849,25 @@ function createScheduler(opts = {}) {
           results.push({ shopId, status: rec.status, plans: rec.plans });
           continue;
         }
+        // 2026-11-27（用户要求）：失败不再按原因封当日——只要账本能证明当日"从未发布"，
+        // 每个补发 tick（值守每轮巡查完成后触发）都重试，登录失效/身份发现失败等一律重试。
+        // 疑似已发布（unknown/in-progress/任何消费痕迹）仍保持既有 noReplay 封存，绝不重放。
         const retryDiscovery = rec.status === 'blocked' && canRetryDiscovery(rec, maxUnsubmittedRetries);
+        const retryFailed = (rec.status === 'failed' || rec.status === 'blocked' || rec.status === 'failed-permanent')
+          && provenNoPublicationRecord(rec);
         if (retryDiscovery) {
           const nextAt = Date.parse(rec.discoveryRetry?.nextAt);
           if (Number.isFinite(nextAt) && nowMs() < nextAt) {
             results.push({ shopId, status: 'blocked', plans: rec.plans, error: rec.error, retryWaiting: true });
             continue;
           }
+        } else if (retryFailed) {
+          // 审计：日内重试链记入 retryHistory（有界 10 条），不覆盖原始失败原因。
+          rec.retryHistory = Array.isArray(rec.retryHistory) ? rec.retryHistory.slice(-9) : [];
+          rec.retryHistory.push({
+            at: new Date(nowMs()).toISOString(), planNumber: rec.plans + 1,
+            reason: rec.error || rec.status, releasedBy: 'retry-every-tick',
+          });
         } else if (rec.status === 'failed' || rec.status === 'unknown' || rec.status === 'failed-permanent' || rec.status === 'blocked') {
           results.push({ shopId, status: rec.status, plans: rec.plans, error: rec.error }); continue;
         }

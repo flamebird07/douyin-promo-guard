@@ -334,7 +334,8 @@ class ChengfangRunner {
       fresh = await this.coordinator.readAndEvaluate(shopCfg);
     } catch (e) {
       const reason = `操作前重新读取数据未通过核验：${e.reason || e.message}。零请求`;
-      this.audit({ ...base, step: 'pre-batch-revalidate', ok: false, error: reason });
+      // 2026-11-27：读取器卡点现场指路（诊断落点/截图/观察摘要）随审计落盘，供人工核对。
+      this.audit({ ...base, step: 'pre-batch-revalidate', ok: false, error: reason, ...(e && e.stuckEvidence ? { stuckEvidence: e.stuckEvidence } : {}) });
       return { outcome: 'blocked', reason, counts, batchDate, error: e };
     }
     const pre = {

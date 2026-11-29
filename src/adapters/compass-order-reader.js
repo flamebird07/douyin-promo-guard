@@ -55,6 +55,42 @@ const HOME_URL = 'https://fxg.jinritemai.com/ffa/mshop/homepage/index';
 const ORDER_LABEL = '成交订单数';
 const OVERVIEW_TITLE = '经营概况';
 
+/**
+ * 卡点诊断落点（2026-11-27）：logs/ 与 evidence/ 均不入库。
+ * - ORDER_DIAG_LOG：每次读取追加一行（成功=基线耗时/探测次数；卡点=现场事实）；
+ *   仅当调用方显式传入 orderDiagLog 时启用，离线注入测试默认零落盘。
+ * - ORDER_STUCK_OBSERVE_MS：卡点后**只看不动**的有界继续观察——区分「指标卡片迟到」
+ *   与「始终不出现」；观察结果只进诊断，不改本次读取的阻止结论（0/未传 = 不观察）。
+ * - 生产接线（monitor._makeReader / CLI orders）**默认关闭**全部现场采集
+ *   （深度采集/卡点截图/继续观察/诊断落盘），仅当环境变量 PROMO_ORDER_DIAG=1
+ *   显式开启时才经 resolveOrderDiagOptions() 传入以上两项（2026-11-29 复审整改）。
+ * 诊断全部尽力而为：任何异常都吞掉，绝不改变读取结果、护栏语义与 Cookie 链路。
+ */
+const ORDER_DIAG_LOG = path.join(__dirname, '..', '..', 'logs', 'compass-order-diag.log');
+const ORDER_STUCK_OBSERVE_MS = 30000;
+const ORDER_STUCK_OBSERVE_STEP_MS = 5000;
+// 现场采集显式开关：仅 "1" 视为开启；未设置/其它值一律关闭（默认关闭）。
+const ORDER_DIAG_ENV_FLAG = 'PROMO_ORDER_DIAG';
+
+/**
+ * 生产接线的诊断选项解析：默认返回 {}（关闭现场采集）；
+ * 仅当 env[ORDER_DIAG_ENV_FLAG] === '1' 时返回 { orderDiagLog, orderStuckObserveMs }。
+ * @param {object} [env] 环境变量对象（缺省 process.env；测试可注入）
+ */
+function resolveOrderDiagOptions(env) {
+  const e = env || process.env;
+  if (String(e[ORDER_DIAG_ENV_FLAG] || '').trim() !== '1') return {};
+  return { orderDiagLog: ORDER_DIAG_LOG, orderStuckObserveMs: ORDER_STUCK_OBSERVE_MS };
+}
+
+/** 诊断行追加（尽力而为）。 */
+function appendOrderDiagLine(file, obj) {
+  try {
+    fs.appendFileSync(file, `${JSON.stringify(obj)}\n`);
+    return true;
+  } catch (_) { return false; }
+}
+
 // ── 页面内提取（生产逻辑，自包含函数：reader 通过 page.evaluate 调用，
 //    DOM 回归测试通过 setContent + page.evaluate 复用同一函数）────────
 
@@ -188,6 +224,147 @@ function extractOrderValueInPage(args) {
   };
 }
 
+// ── 卡点现场事实（自包含函数：卡点时 reader 通过 target.evaluate 调用，
+//    DOM 回归测试通过 setContent + page.evaluate 复用同一函数）──────────
+
+/**
+ * 罗盘卡点现场事实采集（只读：零点击、零导航、零请求，不读取 Cookie）。
+ * 背景（2026-11-23～27 实录 6 次，跨 3 店、均在夜间）：「页面未找到 pay_cnt 指标节点」
+ * 时罗盘页已打开、店铺身份核验通过、页面可见"经营概况"，而 pay_cnt 节点在 15 次秒级
+ * 探测窗口内始终缺失；此前失败路径不留现场，无法区分「指标卡片数据未返回/加载失败态」
+ * 「指标配置或版式变化」「浮层/登录控件」。地址只取 origin+pathname 与查询参数名
+ * （不带参数值——瞬态参数可能含会话类标记）。
+ * @param {object} args {uuid, label, overview, deep}；deep=true 时另做全文档属性名扫描
+ *        与经营概况容器文本/状态标记采集（仅卡点路径使用）。
+ * @returns 事实对象；单项异常只记入 errors，不抛出。
+ */
+function collectOrderPageFactsInPage(args) {
+  const uuid = (args && args.uuid) || 'pay_cnt';
+  const expectLabel = (args && args.label) || '成交订单数';
+  const overviewTitle = (args && args.overview) || '经营概况';
+  const deep = !(args && args.deep === false);
+  const errors = [];
+  const clip = (v, n) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim().slice(0, n);
+  const err = (tag, e) => errors.push(`${tag}:${String((e && e.message) || e).slice(0, 80)}`);
+  const visible = (el) => {
+    try {
+      const r = el.getBoundingClientRect();
+      if (!r || !(r.width > 0 && r.height > 0)) return false;
+      const cs = getComputedStyle(el);
+      return cs.display !== 'none' && cs.visibility !== 'hidden';
+    } catch (_) { return false; }
+  };
+  const ownText = (el) => Array.from(el.childNodes)
+    .filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => n.textContent.trim()).join('');
+  const out = { errors };
+  try {
+    out.readyState = document.readyState;
+    out.title = clip(document.title, 80);
+    const u = new URL(location.href);
+    out.page = u.origin + u.pathname;
+    out.queryKeys = Array.from(new URLSearchParams(u.search).keys()).slice(0, 20);
+    out.viewport = { w: window.innerWidth, h: window.innerHeight, scrollY: Math.round(window.scrollY) };
+  } catch (e) { err('address', e); }
+  try {
+    const text = document.body ? (document.body.innerText || '') : '';
+    out.bodyTextLength = text.length;
+    if (deep) out.bodyTextHead = clip(text, 400);
+  } catch (e) { err('body', e); }
+  // 页面上全部指标节点（判断「指标配置变化/版式变化」：pay_cnt 是否被换名或换位）
+  try {
+    const nodes = document.querySelectorAll('[data-index-uuid]');
+    out.indexNodeCount = nodes.length;
+    out.indexNodes = Array.from(nodes).slice(0, 80)
+      .map((el) => ({ uuid: el.getAttribute('data-index-uuid'), label: clip(el.textContent, 30), visible: visible(el) }));
+  } catch (e) { err('indexNodes', e); }
+  // 口径 tabs（与提取函数同口径：可见 tab + 祖先 aurora-tabs-tab-active）
+  const tabState = (text) => {
+    try {
+      for (const el of document.querySelectorAll('body *')) {
+        if (ownText(el) !== text) continue;
+        const rect = el.getBoundingClientRect();
+        if (!(rect.width > 0 && rect.height > 0)) continue;
+        let a = el, active = false, isTab = false;
+        for (let k = 0; k < 6 && a; k++) {
+          const cls = String(a.className || '');
+          if (cls.includes('aurora-tabs-tab-active')) active = true;
+          if (cls.includes('aurora-tabs-tab')) isTab = true;
+          a = a.parentElement;
+        }
+        if (isTab) return { found: true, active };
+      }
+    } catch (e) { err('tab:' + text, e); }
+    return { found: false, active: false };
+  };
+  out.tabs = { realtime: tabState('实时'), saleAll: tabState('全店') };
+  if (deep) {
+    // 全文档含 uuid/index 的属性名（判断 data-index-uuid 是否被改名）
+    try {
+      const names = new Set();
+      for (const el of document.querySelectorAll('*')) {
+        for (const a of el.attributes) { if (/uuid|index/i.test(a.name)) names.add(a.name); }
+      }
+      out.attrNames = Array.from(names).slice(0, 30);
+    } catch (e) { err('attrNames', e); }
+    // 经营概况标题 → 逐级祖先的文本片段（卡点时卡片区到底显示了什么）
+    try {
+      let titleEl = null;
+      for (const el of document.querySelectorAll('body *')) {
+        if (ownText(el) === overviewTitle && visible(el)) { titleEl = el; break; }
+      }
+      out.overviewTitleFound = Boolean(titleEl);
+      out.overviewAncestors = [];
+      if (titleEl) {
+        let a = titleEl.parentElement;
+        for (let d = 0; d < 10 && a && a !== document.body; d++, a = a.parentElement) {
+          const text = a.textContent || '';
+          // 只留标题以外还有内容的祖先（标题行 → 卡片容器），跳过仅含标题本身的包装层
+          if (text.length > overviewTitle.length && text.length <= 2000) {
+            out.overviewAncestors.push({ depth: d + 1, cls: clip(a.className, 60), textLen: text.length, textHead: clip(text, 300) });
+          }
+          if (out.overviewAncestors.length >= 4) break;
+        }
+      }
+    } catch (e) { err('overview', e); }
+    // 指标卡现状：每张卡的标签/当前值节点文本（判断卡片是否渲染、值是否加载）
+    try {
+      out.dataCards = Array.from(document.querySelectorAll('.aurora-data-card-card-item')).slice(0, 20).map((item) => ({
+        label: clip(item.querySelector('.aurora-data-card-title') ? item.querySelector('.aurora-data-card-title').textContent : item.textContent, 24),
+        uuid: (item.querySelector('[data-index-uuid]') || { getAttribute: () => null }).getAttribute('data-index-uuid'),
+        valueMain: clip(item.querySelector('.aurora-data-card-value-main') ? item.querySelector('.aurora-data-card-value-main').textContent : null, 20),
+        data: clip(item.querySelector('.aurora-data-card-data') ? item.querySelector('.aurora-data-card-data').textContent : null, 20),
+        visible: visible(item),
+      }));
+    } catch (e) { err('dataCards', e); }
+    // 疑似加载/空/错误态：可见元素的类名或短文本命中关键词
+    try {
+      const markers = [];
+      const clsRe = /skeleton|loading|spin|placeholder|empty|error|exception/i;
+      const txtRe = /暂无|加载|失败|重试|异常|网络|稍后|无权限|没有权限/;
+      for (const el of document.querySelectorAll('body *')) {
+        if (markers.length >= 12) break;
+        if (!visible(el)) continue;
+        const cls = String(el.className || '');
+        const txt = ownText(el);
+        if (clsRe.test(cls) || (txt && txt.length <= 20 && txtRe.test(txt))) {
+          markers.push({ by: clsRe.test(cls) ? 'class' : 'text', cls: clip(cls, 60), text: clip(txt || el.textContent, 40) });
+        }
+      }
+      out.stateMarkers = markers;
+    } catch (e) { err('stateMarkers', e); }
+    // 店名 / 登录控件 / 浮层（判断是否被弹窗、引导或登录态打断）
+    try {
+      out.userNames = Array.from(document.querySelectorAll('[class*="userName"]')).filter(visible).slice(0, 3).map((el) => clip(el.textContent, 40));
+      out.loginVisible = Array.from(document.querySelectorAll('input')).some((el) => visible(el) && /^(password|tel)$/i.test(el.type || ''))
+        || Array.from(document.querySelectorAll('button')).some((el) => visible(el) && ownText(el) === '登录');
+      out.dialogs = Array.from(document.querySelectorAll('[role="dialog"], [class*="modal"], [class*="drawer"], [class*="guide"], [class*="tour"]'))
+        .filter(visible).slice(0, 5).map((el) => ({ cls: clip(el.className, 60), text: clip(el.textContent, 120) }));
+    } catch (e) { err('overlays', e); }
+  }
+  out.expected = { uuid, label: expectLabel };
+  return out;
+}
+
 // ── 纯逻辑（可隔离测试）───────────────────────────────────────────
 
 /**
@@ -265,12 +442,108 @@ function matchShopIdentity(pageShopName, shopCfg) {
  * @param {()=>number} [p.nowFn]
  * @param {boolean} [p.headless]    默认 true
  * @param {string} [p.evidenceDir]  读取证据截图目录（默认项目 evidence/）
+ * @param {string} [p.orderDiagLog] 卡点诊断日志路径；显式传入才启用（见 ORDER_DIAG_LOG）
+ * @param {number} [p.orderStuckObserveMs] 卡点后只看不动的继续观察上限毫秒（须随 orderDiagLog 传入）
  */
 function createCompassOrderReader(p) {
   const loginCfg = p.loginCfg;
   const nowFn = p.nowFn || (() => Date.now());
   const headless = p.headless !== false;
   const evidenceDir = p.evidenceDir || path.join(__dirname, '..', '..', 'evidence');
+  // 卡点诊断（2026-11-27）：显式传入 orderDiagLog 才启用——离线注入测试零落盘、零额外等待。
+  const orderDiagLog = typeof p.orderDiagLog === 'string' && p.orderDiagLog ? p.orderDiagLog : null;
+  const stuckObserveMs = orderDiagLog ? sanitizePositiveMs(p.orderStuckObserveMs, 0) : 0;
+  const PROBE_ARGS = { uuid: 'pay_cnt', label: ORDER_LABEL, overview: OVERVIEW_TITLE };
+
+  /** 地址脱引用：只留 origin+pathname 与查询参数名（参数值可能含会话类标记，绝不落盘）。 */
+  const pageRef = (url) => {
+    try {
+      const u = new URL(url);
+      return { page: u.origin + u.pathname, queryKeys: Array.from(new URLSearchParams(u.search).keys()).slice(0, 20) };
+    } catch (_) { return null; }
+  };
+
+  /** 卡点现场截图（尽力而为；路径形如 evidence/compass-stuck-<startedAt>[-end].png）。 */
+  const takeStuckScreenshot = async (target, startedAt, suffix) => {
+    try {
+      if (typeof target.screenshot !== 'function') return null;
+      if (!fs.existsSync(evidenceDir)) fs.mkdirSync(evidenceDir, { recursive: true });
+      const file = path.join(evidenceDir, `compass-stuck-${startedAt}${suffix}.png`);
+      await target.screenshot({ path: file, timeout: 8000 });
+      return file;
+    } catch (_) { return null; }
+  };
+
+  /**
+   * 卡点诊断落盘（只读零点击；尽力而为）：成功读取只记基线（探测次数/耗时/页面指标节点集）；
+   * 探测窗口耗尽则记页面事实 + 现场截图 + 有界继续观察（区分「指标卡片迟到」与「始终不出现」）。
+   * 返回给审计/日志指路的摘要；任何异常由调用方吞掉，绝不改变本次读取结论。
+   */
+  const collectOrderDiag = async (ctx) => {
+    if (!orderDiagLog) return null;
+    const { target, page, shopCfg, probeTrace, lastProbe, startedAt, probeStartedAt, entry, landedUrl, ok } = ctx;
+    const base = {
+      ts: new Date(nowFn()).toISOString(),
+      event: ok ? 'order-read-ok' : 'order-read-stuck',
+      shopId: shopCfg && shopCfg.id,
+      attempts: probeTrace.length,
+      probeMs: probeTrace.length ? probeTrace[probeTrace.length - 1].ms : 0,
+      code: ok ? 'ok' : (lastProbe && lastProbe.code),
+      entry,
+      landed: pageRef(landedUrl),
+    };
+    let facts = null;
+    try {
+      facts = await target.evaluate(collectOrderPageFactsInPage, { ...PROBE_ARGS, deep: !ok });
+    } catch (e) { facts = { errors: ['evaluate:' + String((e && e.message) || e).slice(0, 80)] }; }
+    const summary = { diagLog: orderDiagLog };
+    if (ok) {
+      appendOrderDiagLine(orderDiagLog, {
+        ...base,
+        valueText: lastProbe && lastProbe.valueText,
+        indexUuids: facts && Array.isArray(facts.indexNodes) ? facts.indexNodes.map((n) => n.uuid).slice(0, 40) : null,
+      });
+      return summary;
+    }
+    const screenshot = await takeStuckScreenshot(target, startedAt, '');
+    const observe = [];
+    let recovered = null;
+    for (let waited = 0; waited < stuckObserveMs; waited += ORDER_STUCK_OBSERVE_STEP_MS) {
+      if (typeof target.isClosed === 'function' && target.isClosed()) { observe.push({ ms: nowFn() - probeStartedAt, closed: true }); break; }
+      const slept = await page.waitForTimeout(ORDER_STUCK_OBSERVE_STEP_MS).then(() => true, () => false);
+      if (!slept) { observe.push({ ms: nowFn() - probeStartedAt, pageClosed: true }); break; }
+      const pr = await target.evaluate(extractOrderValueInPage, PROBE_ARGS)
+        .catch((e) => ({ code: 'evaluate_error', reason: String(e.message).slice(0, 160) }));
+      const at = nowFn() - probeStartedAt;
+      const readable = Boolean(pr && pr.code === 'ok' && pr.saleScope && pr.saleScope.realtimeActive && pr.saleScope.saleAllActive);
+      observe.push({
+        ms: at,
+        code: pr && pr.code,
+        ...(pr && pr.code === 'ok' ? { valueText: pr.valueText, realtimeActive: Boolean(pr.saleScope && pr.saleScope.realtimeActive), saleAllActive: Boolean(pr.saleScope && pr.saleScope.saleAllActive) } : {}),
+      });
+      // 「迟到可读」= 与正常收敛同一条件（当前值可读 + 实时/全店双口径选中）
+      if (readable) { recovered = { afterMs: at }; break; }
+    }
+    const endScreenshot = observe.length && !recovered ? await takeStuckScreenshot(target, startedAt, '-end') : null;
+    appendOrderDiagLine(orderDiagLog, {
+      ...base,
+      reason: lastProbe && lastProbe.reason,
+      probeTrace,
+      facts,
+      screenshot,
+      endScreenshot,
+      observe,
+      recovered,
+    });
+    return {
+      ...summary,
+      screenshot,
+      endScreenshot,
+      indexNodeCount: facts && facts.indexNodeCount,
+      observeMs: observe.length ? observe[observe.length - 1].ms : 0,
+      recoveredAfterMs: recovered ? recovered.afterMs : null,
+    };
+  };
   // COOKIE-PROCESS-ISOLATION-20261026：店铺浏览器启动助手（恢复重载时启动**全新**进程）
   // 与恢复候选专用独立浏览器工厂（每个候选一份全新进程；绝不复用共享店铺浏览器）。
   // 校正：店铺浏览器启动同样经"每次全新实例"工厂包装（对象身份查重）——注入工厂在恢复后
@@ -459,6 +732,7 @@ function createCompassOrderReader(p) {
       if ((await labelLoc.count()) === 0) {
         throw new DataGuardError('抖店主页面未找到"成交订单数"文字入口（页面结构可能变化），不使用主页外层数字');
       }
+      const entryCount = await labelLoc.count(); // 诊断：首页精确入口数量（>1 = 可能点错入口）
       const popupPromise = context.waitForEvent('page', { timeout: 25000 }).catch(() => null);
       const navPromise = page.waitForURL(/compass\.jinritemai\.com/, { timeout: 25000 }).catch(() => null);
       await labelLoc.first().click({ timeout: 15000 });
@@ -467,6 +741,7 @@ function createCompassOrderReader(p) {
       await page.waitForTimeout(2000);
       const target = popup && !popup.isClosed() ? popup : page;
       sessionTarget = target;
+      const viaPopup = target !== page; // 诊断：新标签页打开 or 当前页跳转
 
       // 3) 落点核验：电商罗盘 + 经营概况
       await target.waitForLoadState('domcontentloaded', { timeout: 20000 }).catch(() => {});
@@ -486,35 +761,52 @@ function createCompassOrderReader(p) {
       //    当前值缺失/隐藏/加载中/占位时如实阻止，绝不回退读取昨日/同行基准。
       let probed = null;
       let lastProbe = null;
+      let settled = false; // 探测窗口内拿到「当前值可读 + 实时/全店双口径选中」
+      const probeTrace = []; // 诊断：每次探测的相对时刻与状态码
+      const probeStartedAt = nowFn();
       for (let attempt = 0; attempt < 15; attempt++) {
-        probed = await target.evaluate(extractOrderValueInPage, {
-          uuid: 'pay_cnt',
-          label: ORDER_LABEL,
-          overview: OVERVIEW_TITLE,
-        }).catch((e) => ({ code: 'evaluate_error', reason: String(e.message).slice(0, 160) }));
+        probed = await target.evaluate(extractOrderValueInPage, PROBE_ARGS).catch((e) => ({ code: 'evaluate_error', reason: String(e.message).slice(0, 160) }));
         lastProbe = probed;
+        probeTrace.push({ ms: nowFn() - probeStartedAt, code: probed && probed.code });
         if (probed.code === 'ok'
           && probed.saleScope.realtimeActive
-          && probed.saleScope.saleAllActive) break;
+          && probed.saleScope.saleAllActive) { settled = true; break; }
         await page.waitForTimeout(1000); // 等待真实数据加载
       }
+      // 卡点诊断（显式启用时）：成功记基线；窗口耗尽则留现场（事实/截图/继续观察）。
+      // 只读零点击、尽力而为——任何异常都吞掉，下方阻止语义与成功路径完全不变。
+      let diag = null;
+      if (orderDiagLog) {
+        try {
+          diag = await collectOrderDiag({
+            target, page, shopCfg, probeTrace, lastProbe, startedAt, probeStartedAt,
+            entry: { labelCount: entryCount, viaPopup },
+            landedUrl, ok: settled,
+          });
+        } catch (_) { diag = null; }
+      }
+      const attachDiag = (err) => {
+        // 审计/日志指路（只含落点路径与观察摘要，不含页面文本）
+        if (diag && !settled && err instanceof DataGuardError) err.stuckEvidence = diag;
+        return err;
+      };
       if (!probed || probed.code !== 'ok') {
         const reason = probed && probed.reason ? probed.reason : '页面提取失败';
         const detail = probed && probed.code === 'value_placeholder'
           ? { source: 'compass-order-reader', metric: 'pay_cnt', observation: 'value_placeholder' }
           : null;
-        throw new DataGuardError(`"成交订单数"读取失败：${reason}（不回退读取昨日值/同行基准）`, detail);
+        throw attachDiag(new DataGuardError(`"成交订单数"读取失败：${reason}（不回退读取昨日值/同行基准）`, detail));
       }
       const saleScope = probed.saleScope || {};
       if (!saleScope.saleAllActive) {
-        throw new DataGuardError(
+        throw attachDiag(new DataGuardError(
           `订单口径核验失败：售卖类型未处于"全店"选中态（实测 ${saleScope.saleAllFound ? '全店未选中' : '页面未见售卖类型 tabs'}）；仅实时选中不足以保证全店订单口径`
-        );
+        ));
       }
       if (!saleScope.realtimeActive) {
-        throw new DataGuardError(
+        throw attachDiag(new DataGuardError(
           `订单口径核验失败：日期范围未处于"实时"选中态（实测 ${saleScope.realtimeFound ? '实时未选中' : '页面未见实时 tabs'}）`
-        );
+        ));
       }
       const parsed = parseIntegerCount(probed.valueText);
       if (!parsed.ok) throw new DataGuardError(`"成交订单数"数值解析失败: ${JSON.stringify(probed.valueText)}（${parsed.reason}）`);
@@ -601,9 +893,14 @@ function createCompassOrderReader(p) {
 module.exports = {
   createCompassOrderReader,
   extractOrderValueInPage,
+  collectOrderPageFactsInPage,
   extractOrderMetric,
   pickValueFromCardText,
   verifyDateScopeFromUrl,
   matchShopIdentity,
   ORDER_LABEL,
+  ORDER_DIAG_LOG,
+  ORDER_STUCK_OBSERVE_MS,
+  ORDER_DIAG_ENV_FLAG,
+  resolveOrderDiagOptions,
 };

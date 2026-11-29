@@ -274,3 +274,19 @@ test('G8 审计收敛：只有 start/done/retry，无 recovery-*/gate-* 事件',
     assert.ok(!events.includes(forbidden), `不得再出现 ${forbidden}: ${JSON.stringify(events)}`);
   }
 });
+
+test('G9 2026-11-27：全店托管首屏 hasNext=null 与只读范围无法确认 → 同轮一次只读重读；严格整串', () => {
+  const dataDir = makeTempDir('grt-g9-');
+  const mon = buildMonitor({ dataDir, opener: async () => { throw new Error('unused'); } });
+  const blocked = (reason) => ({ status: 'blocked', blocked: 'ad_state_read', reason });
+  // 允许进入同轮一次只读重读：
+  assert.equal(mon._isTransientReadError(blocked('乘方「全店托管」第 1 页 hasNext=null：分页结束标记不明确，清单不完整')), true, '全店托管首屏 hasNext=null');
+  assert.equal(mon._isTransientReadError(blocked('乘方「商品自选」第 1 页 hasNext=null：分页结束标记不明确，清单不完整')), true, '商品自选首屏 hasNext=null');
+  assert.equal(mon._isTransientReadError(blocked('乘方只读页面范围无法确认，拒绝判定关闭')), true, '只读范围无法确认');
+  // 严格整串：第 2 页 / 其它 tab / 组合文本一律不点亮：
+  assert.equal(mon._isTransientReadError(blocked('乘方「全店托管」第 2 页 hasNext=null：分页结束标记不明确，清单不完整')), false);
+  assert.equal(mon._isTransientReadError(blocked('乘方「其他」第 1 页 hasNext=null：分页结束标记不明确，清单不完整')), false);
+  assert.equal(mon._isTransientReadError(blocked('首次回读失败：乘方只读页面范围无法确认，拒绝判定关闭')), false);
+  // Auth 分类仍不重试：
+  assert.equal(mon._isTransientReadError({ status: 'blocked', blocked: 'auth', reason: '乘方只读页面范围无法确认，拒绝判定关闭' }), false);
+});

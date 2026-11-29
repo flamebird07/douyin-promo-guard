@@ -69,6 +69,11 @@ const TRANSPORT_READ_REASON_RE = /net::ERR_(?:CONNECTION_(?:CLOSED|RESET|ABORTED
 // 允许它进入既有有界恢复链（新 session 只读全量重读；当次读数仍 blocked/zeroClick，绝不复用不完整 rows）。
 // 不得泛化：其他 tab、第 2 页起、hasNext 为字符串/true、页码乱序、重复 ID、total 非法等一律不在此列。
 const SUBSELECT_FIRST_PAGE_HASNEXT_NULL_REASON = '乘方「商品自选」第 1 页 hasNext=null：分页结束标记不明确，清单不完整';
+// 2026-11-27：只读状态读取时 40s 内没等到"商品自选/全店托管"子标签 → 页面范围无法确认。
+// 属"本次读数不可信"的读取事实（零点击），与商品自选 hasNext=null 同口径允许同轮一次只读重读。
+const CHENGFANG_READONLY_SCOPE_UNCONFIRMED_REASON = '乘方只读页面范围无法确认，拒绝判定关闭';
+// 首屏 hasNext=null 的严格整串（仅第 1 页、仅两个子标签、仅 null）；其它 tab/页码/类型一律不匹配。
+const CHENGFANG_FIRST_PAGE_HASNEXT_NULL_RE = /^乘方「(?:商品自选|全店托管)」第 1 页 hasNext=null：分页结束标记不明确，清单不完整$/;
 // mixed 收敛视图（界面/推送文案）：mixed 只作过渡观测，永不算完成；三种态全部来自真实门闩/回读状态。
 const MIXED_RECONCILE_TEXT = Object.freeze({
   pending_recheck: '待收敛',
@@ -1463,10 +1468,14 @@ class Monitor {
       }
     }
     if (useCompass) {
-      const { createCompassOrderReader } = require('../adapters/compass-order-reader');
+      const { createCompassOrderReader, resolveOrderDiagOptions } = require('../adapters/compass-order-reader');
       // 2026-10-18：罗盘收尾检查点回写审计同样接入 _audit（此前未传，事件不落审计）。
+      // 2026-11-27：卡点诊断接线——「找不到 pay_cnt 指标节点」等探测窗口耗尽的失败路径
+      // 留现场（页面事实/截图/有界继续观察，只读零点击）；不改任何读取与护栏语义。
+      // 2026-11-29 复审整改：现场采集默认关闭，仅当环境变量 PROMO_ORDER_DIAG=1 显式开启。
       orderReader = createCompassOrderReader({
         loginCfg: this.config.login, nowFn: this.nowFn, audit: (e) => this._audit(e), ...authRecovery,
+        ...resolveOrderDiagOptions(),
       });
     }
     return createCompositeReader({ costReader, orderReader, adReader });
@@ -2536,6 +2545,10 @@ class Monitor {
     // 但全新 session 的只读全量重读安全，纳入既有有界链，避免本店挂到下一个 30 分钟周期。
     // 严格相等而非"包含"：组合展示文本里的历史短语不得再次点亮白名单。
     if (reason === SUBSELECT_FIRST_PAGE_HASNEXT_NULL_REASON) return true;
+    // 2026-11-27：全店托管首屏 hasNext=null、只读范围无法确认（子标签未就绪）：整串严格匹配，
+    // 组合文本中的历史短语不会再次点亮；重读是全新 session 的零点击只读，安全。
+    if (CHENGFANG_FIRST_PAGE_HASNEXT_NULL_RE.test(reason)) return true;
+    if (reason === CHENGFANG_READONLY_SCOPE_UNCONFIRMED_REASON) return true;
     return /末页已读行数\s*\d+\s*与\s*total\s*\d+\s*不一致|分页 total 不一致|导航"乘方"未到达管理页|乘方页未找到.*子标签|刷新后未能恢复商品计划视图|回读前刷新乘方管理页失败|乘方「[^」]+」刷新失败/.test(reason);
   }
 
@@ -4126,8 +4139,12 @@ class Monitor {
       rt.dataRefreshing = false;
       if (rt.lastData && typeof rt.lastData === "object") rt.lastData.refreshing = false;
       this._memPush(this.recentErrors, { scope: `shop:${shopCfg.id}`, error: reason, code: e.code || null }, undefined, 'error');
-      this._audit({ kind: 'poll', shopId: shopCfg.id, status: 'stopped', reason, code: e.code || null });
-      log.warn(`店铺 ${shopCfg.id} 本轮停止: ${reason}`);
+      // 2026-11-27：读取器卡点现场指路（诊断落点/截图/观察摘要）随审计落盘，供人工核对。
+      this._audit({
+        kind: 'poll', shopId: shopCfg.id, status: 'stopped', reason, code: e.code || null,
+        ...(e && e.stuckEvidence ? { stuckEvidence: e.stuckEvidence } : {}),
+      });
+      log.warn(`店铺 ${shopCfg.id} 本轮停止: ${reason}` + (e && e.stuckEvidence && e.stuckEvidence.screenshot ? `（卡点现场：${e.stuckEvidence.screenshot}）` : ''));
       return { status: 'stopped', reason, code: e.code || null };
     }
   }

@@ -179,14 +179,18 @@ async function cmdOrders() {
   }
 
   console.log(`读取店铺: ${shop.compassShopName || shop.name || shop.id}（cookie=${shop.cookieFile}，只读）`);
-  const { createCompassOrderReader } = require('./adapters/compass-order-reader');
-  const reader = createCompassOrderReader({ loginCfg });
+  const { createCompassOrderReader, resolveOrderDiagOptions } = require('./adapters/compass-order-reader');
+  // 2026-11-27：与值守巡查同一套卡点诊断（成功记基线；找不到指标节点时留现场）。
+  // 2026-11-29 复审整改：默认关闭现场采集，仅当环境变量 PROMO_ORDER_DIAG=1 显式开启。
+  const reader = createCompassOrderReader({ loginCfg, ...resolveOrderDiagOptions() });
   try {
     const summary = await reader.readOrderSummary({ shopCfg: shop });
     console.log('订单读取结果（Summary）:');
     console.log(JSON.stringify(summary, null, 2));
   } catch (e) {
-    console.error(`订单读取受阻: ${e.reason || e.message}`);
+    const stuck = e && e.stuckEvidence;
+    console.error(`订单读取受阻: ${e.reason || e.message}`
+      + (stuck && stuck.screenshot ? `（卡点现场：${stuck.screenshot}；诊断记录：${stuck.diagLog}）` : ''));
     process.exit(1);
   }
 }

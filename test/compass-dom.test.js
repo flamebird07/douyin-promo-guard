@@ -89,9 +89,12 @@ test('回归：加载中（当前值节点为空）→ value_loading 阻止', as
   assert.strictEqual(r.valueText, undefined);
 });
 
-test('回归：占位符（—）→ value_placeholder 阻止', async () => {
+test('回归：占位符（—）视为 0 并继续双口径核验 → code ok、valueText 0', async () => {
   const r = await probe(buildPage({ orderCard: buildCard({ valueText: '—' }), tabsHtml: TABS_BOTH_ACTIVE }));
-  assert.strictEqual(r.code, 'value_placeholder');
+  assert.strictEqual(r.code, 'ok');
+  assert.strictEqual(r.valueText, '0', '横杠即 0，视为正常值');
+  assert.strictEqual(r.saleScope.realtimeActive, true);
+  assert.strictEqual(r.saleScope.saleAllActive, true);
 });
 
 test('回归：当前值节点隐藏（display:none）→ value_hidden 阻止', async () => {

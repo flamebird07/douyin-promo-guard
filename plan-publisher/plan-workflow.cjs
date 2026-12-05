@@ -1856,6 +1856,17 @@ async function publishConfirmedPlan(frozen, request, deps) {
       approvedFirstPlan: d.approvedFirstPlan || { account_id: frozen.accountId, product_ids: frozen.productIds },
     });
   } catch (error) {
+    // Only the explicit scheduled opt-in turns the private pre-consume typed error into
+    // a distinguishable refusal. Manual and other callers keep the original return.
+    if (d.preConsumeRefusalOptIn === true
+      && error && error.publicationPreConsume === true
+      && typeof error.publicationStage === 'string' && error.publicationStage !== '') {
+      return {
+        status: 'pre-consume-refused', stage: 'pre-consume',
+        reason: 'pre-consume-refused:' + (error.message || 'authorization-before-consume'),
+        clickResult: null,
+      };
+    }
     return { status: 'unknown', stage: 'initial-publish', reason: 'dispatch-or-ledger-unknown:' + (error && error.message), clickResult: null };
   }
   if (!clickResult || clickResult.clicked !== true) return { status: 'unknown', stage: 'initial-publish', reason: 'publish-click-not-confirmed', clickResult };

@@ -298,7 +298,99 @@ function listManualUnresolved(attempts) {
 function shouldRunReadOnlyRecovery(state, attempts) {
   return listManualUnresolved(attempts).length > 0 || wf.hasUnresolvedPlan(state || {});
 }
+// 消费前置拒绝只有在耐久账本里**没有**该确认号的任何记录时，才是可证明的零消费
+// 前置失败；账本不可读或已有记录一律不得据此放行（保持未知/只读恢复语义）。
+const PRE_CONSUME_ZERO_PROOF_MAPS = ['consumed', 'finalConsumed', 'reopenConsumed'];
+const PRE_CONSUME_ZERO_PROOF_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+function preConsumeZeroProofSameSnapshot(expected, actual) {
+  for (const name of PRE_CONSUME_ZERO_PROOF_MAPS) {
+    let left;
+    let right;
+    try {
+      left = JSON.stringify(expected[name]);
+      right = JSON.stringify(actual[name]);
+    } catch (_) { return false; }
+    if (left !== right) return false;
+  }
+  return true;
+}
+
+function loadPreConsumeZeroProofStore(attemptsFile, strict) {
+  // Distinguish a genuinely missing ledger from any read/format failure first. A default
+  // from the shared loader is never accepted as proof when the file actually exists.
+  let text = null;
+  let missing = false;
+  try { text = fs.readFileSync(attemptsFile, 'utf8'); }
+  catch (error) {
+    if (error && error.code === 'ENOENT') missing = true;
+    else return { ok: false, reason: 'attempts-unreadable' };
+  }
+  if (missing) {
+    // Historical/manual entry keeps treating a missing ledger as zero consumption. The
+    // scheduled closure path opts into strict mode and must observe real three tables.
+    if (strict) return { ok: false, reason: 'attempts-missing' };
+    return { ok: true, missing: true, store: { consumed: {}, finalConsumed: {}, reopenConsumed: {} } };
+  }
+  let rawParsed = null;
+  try { rawParsed = JSON.parse(text); }
+  catch (_) { return { ok: false, reason: 'attempts-json-invalid' }; }
+  if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
+    return { ok: false, reason: 'attempts-store-unreadable' };
+  }
+  for (const name of PRE_CONSUME_ZERO_PROOF_MAPS) {
+    if (!Object.prototype.hasOwnProperty.call(rawParsed, name)
+      || !rawParsed[name] || typeof rawParsed[name] !== 'object' || Array.isArray(rawParsed[name])) {
+      return { ok: false, reason: 'attempts-store-incomplete' };
+    }
+  }
+  let verified = null;
+  try { verified = guard.loadAttemptsStore(attemptsFile); }
+  catch (_) { return { ok: false, reason: 'attempts-loader-failed' }; }
+  // The production loader returns the parsed store itself (plus a finalConsumed default);
+  // never guess an .ok/.store/.attempts wrapper here. The verified read must match the
+  // exact three-table snapshot analyzed above.
+  if (!verified || typeof verified !== 'object' || Array.isArray(verified)
+    || !preConsumeZeroProofSameSnapshot(rawParsed, verified)) {
+    return { ok: false, reason: 'attempts-loader-mismatch' };
+  }
+  return { ok: true, missing: false, store: rawParsed };
+}
+
+function preConsumeRefusalIsZeroConsumption(status, attemptsFile, confirmationId, phaseProof, opts) {
+  if (status !== 'pre-consume-refused') return false;
+  if (typeof confirmationId !== 'string' || confirmationId.trim() === '') return false;
+  const p = phaseProof || {};
+  if (p.preConsume !== true || p.consumptionTouched !== false || p.clickAttempted !== false) return false;
+  const businessDate = typeof p.businessDate === 'string' ? p.businessDate : '';
+  if (!PRE_CONSUME_ZERO_PROOF_DATE_RE.test(businessDate)) return false;
+  const planNumber = Number(p.planNumber);
+  if (!Number.isInteger(planNumber) || planNumber < 1) return false;
+  const runId = p.runId == null ? '' : String(p.runId);
+  const loaded = loadPreConsumeZeroProofStore(attemptsFile, !!(opts && opts.strict === true));
+  if (!loaded.ok) return false;
+  const store = loaded.store;
+  for (const name of PRE_CONSUME_ZERO_PROOF_MAPS) {
+    const map = store[name];
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return false;
+    // Own-key existence is the proof boundary: a present key is never zero, even if null.
+    if (Object.prototype.hasOwnProperty.call(map, confirmationId)) return false;
+    for (const [key, record] of Object.entries(map)) {
+      if (runId && String(key) === runId) return false;
+      if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
+      const recordDate = typeof record.businessDate === 'string' ? record.businessDate : '';
+      if (!PRE_CONSUME_ZERO_PROOF_DATE_RE.test(recordDate)) return false;
+      if (runId && String(record.runId || '') === runId) return false;
+      if (record.confirmationId != null && String(record.confirmationId) === confirmationId) return false;
+      if (recordDate === businessDate) {
+        const recordPlan = Number(record.planNumber);
+        if (!Number.isInteger(recordPlan) || recordPlan === planNumber) return false;
+      }
+      // A dated record that is clearly another day cannot be this attempt and is kept.
+    }
+  }
+  return true;
+}
 // ── R42 scope(S8/B)：当日「准备阶段停滞」的安全收口（preparationClosed ≠ 发布成功）──────
 // 正式排程 run 在 preparing 相位抛异常时，只有能从**确实存在的记录**正面证明
 // 「从未进入任何消费」才允许收口为 preparation-stopped：
@@ -1613,19 +1705,49 @@ function provePreInitialPolicyCancelReadyZeroConsumption(stateRaw, attempts, bus
     proof: { initialConsumptions: 0, finalConsumptions: 0, reopenConsumptions: 0, manualUnresolved: 0, plansContainsNumber: false, confirmationConsumptionsRecorded: false },
   };
 }
+function preInitialPolicyCancelBindingMismatch(raw, chk, expected, businessDate) {
+  const f = raw && raw.active && raw.active.frozen;
+  if (!f || typeof f !== 'object' || Array.isArray(f)) return 'frozen-missing';
+  if (expected.businessDate != null && String(expected.businessDate) !== String(businessDate)) return 'expected-business-date';
+  if (expected.planNumber != null && Number(expected.planNumber) !== chk.planNumber) return 'expected-plan-number';
+  if (expected.runId != null && String(expected.runId) !== chk.runId) return 'expected-run-id';
+  if (expected.confirmationId != null && String(expected.confirmationId) !== String(f.confirmationId)) return 'expected-confirmation-id';
+  if (expected.manifestHash != null && String(expected.manifestHash).toLowerCase() !== String(f.manifestHash).toLowerCase()) return 'expected-manifest';
+  if (expected.accountId != null && String(expected.accountId) !== '' && String(expected.accountId) !== String(f.accountId)) return 'expected-account';
+  if (expected.planName != null && String(expected.planName) !== String(f.planName || '')) return 'expected-plan-name';
+  if (expected.nonce != null && String(expected.nonce) !== String(f.nonce || '')) return 'expected-nonce';
+  if (expected.planNumber != null && Number(f.planNumber) !== Number(expected.planNumber)) return 'expected-frozen-plan-number';
+  if (expected.runId != null && String(f.runId || '') !== String(expected.runId)) return 'expected-frozen-run-id';
+  return '';
+}
+
 function applyProvenPreInitialPolicyCancelClose(stateFile, attemptsFile, businessDate, closure, opts) {
   const o = opts || {};
+  const strictZeroProof = o.strictZeroProof === true;
   const now = typeof o.nowMs === 'function' ? o.nowMs() : Date.now();
   let raw;
   try { raw = JSON.parse(fs.readFileSync(stateFile, 'utf8')); }
   catch (error) { return { closed: false, reason: 'policy-cancel-close-state-unreadable:' + scheduledErrorText(error) }; }
-  if (!fs.existsSync(attemptsFile)) return { closed: false, reason: 'policy-cancel-close-attempts-file-missing' };
   let attempts;
+  if (!fs.existsSync(attemptsFile)) return { closed: false, reason: 'policy-cancel-close-attempts-file-missing' };
   try { attempts = JSON.parse(fs.readFileSync(attemptsFile, 'utf8')); }
   catch (error) { return { closed: false, reason: 'policy-cancel-close-attempts-unreadable:' + scheduledErrorText(error) }; }
   const chk = provePreInitialPolicyCancelReadyZeroConsumption(raw, attempts, businessDate, closure);
   if (!chk.ok) return { closed: false, reason: 'policy-cancel-close-recheck-failed:' + chk.reason };
   const f = raw.active.frozen;
+  const expected = o.expected || null;
+  if (expected) {
+    const mismatch = preInitialPolicyCancelBindingMismatch(raw, chk, expected, businessDate);
+    if (mismatch) return { closed: false, reason: 'policy-cancel-close-binding-mismatch:' + mismatch };
+  }
+  // The final durable proof honors the caller's proof mode: scheduled pre-consume closure
+  // passes strictZeroProof, while historical paths keep the non-strict contract.
+  if (strictZeroProof && !preConsumeRefusalIsZeroConsumption('pre-consume-refused', attemptsFile, String(f.confirmationId), {
+    preConsume: true, consumptionTouched: false, clickAttempted: false,
+    businessDate: String(businessDate), planNumber: chk.planNumber, runId: chk.runId,
+  }, { strict: strictZeroProof })) {
+    return { closed: false, reason: 'policy-cancel-close-consumption-not-zero' };
+  }
   const c = closure || {};
   const fastReason = String(c.reason || 'scheduled-policy-drift-before-initial');
   const fact = {
@@ -1657,7 +1779,6 @@ function applyProvenPreInitialPolicyCancelClose(stateFile, attemptsFile, busines
   atomicWrite(stateFile, raw);
   return { closed: true, fact };
 }
-
 function pageText(el) { return (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim(); }
 function categoryIsActive(snap, category) {
   const norm=x=>String(x||'').replace(/\s/g,'').replace(/流量扶持/g,'');
@@ -9013,16 +9134,72 @@ async function runScheduledPlan(businessInput, opts) {
       return result('blocked', driftReason, { planNumber, manifestHash: frozen.manifestHash, noAction: true, noReplay: true });
     }
     const innerGate = typeof o.runPublishGate === 'function' ? o.runPublishGate : guard.runPublishPlan;
+    const normalizePreConsumeRefusalReason = (reasonText) => String(reasonText == null ? '' : reasonText)
+      .trim().replace(/^pre-consume-refused(?::\s*|$)/, '');
+    const closePreConsumeRefusal = (source, reasonText) => {
+      const text = normalizePreConsumeRefusalReason(reasonText);
+      return applyProvenPreInitialPolicyCancelClose(
+        STATE_FILE, ATTEMPTS_FILE, businessDate,
+        {
+          reason: text ? 'pre-consume-refused:' + text : 'pre-consume-refused',
+          source, shop: business.shop, accountId: business.accountId,
+        },
+        {
+          nowMs: nowOf,
+          strictZeroProof: true,
+          expected: {
+            planNumber, runId, businessDate, confirmationId: frozen.confirmationId,
+            manifestHash: frozen.manifestHash, accountId: business.accountId,
+            planName: frozen.planName, nonce: frozen.nonce,
+          },
+        },
+      );
+    };
+    // Both pre-consume refusal branches share this outcome. A failed closure (strict proof
+    // unavailable, active identity drift, or persist failure) returns unknown/noReplay and
+    // never falls through to the generic publish-unknown writeback.
+    const finishPreConsumeRefusal = (reasonText, source) => {
+      const text = normalizePreConsumeRefusalReason(reasonText);
+      let closure;
+      try { closure = closePreConsumeRefusal(source, text); }
+      catch (error) {
+        return result('unknown', 'pre-consume-refused-closure-failed:persist-error:'
+          + scheduledErrorText(error) + (text ? ':' + text : ''), {
+          planNumber, businessDate, runId, accountId: business.accountId,
+          noAction: true, noReplay: true,
+        });
+      }
+      if (closure.closed) {
+        preserveOwnedBrowser = true;
+        return result('preparation-stopped', closure.fact.reason, {
+          planNumber, businessDate, runId, accountId: business.accountId,
+          noAction: true, noReplay: true, preparationClosure: closure.fact,
+        });
+      }
+      return result('unknown', 'pre-consume-refused-closure-failed:'
+        + (closure.reason || 'unknown') + (text ? ':' + text : ''), {
+        planNumber, businessDate, runId, accountId: business.accountId,
+        noAction: true, noReplay: true,
+      });
+    };
     let res;
     try {
       res = await wf.publishConfirmedPlan(frozen, request, {
         nowMs: () => nowOf(), observe: drivers.observe,
+        // Explicit scheduled opt-in: only this caller may see the private pre-consume typed
+        // error surface as a distinguishable refusal instead of the legacy unknown shape.
+        preConsumeRefusalOptIn: true,
         // 点击前的即时新鲜核查：门本身不改（仍是原 guard.runPublishPlan / 注入门），
         // 只在**派发那一步**再确认一次授权未漂移；拒绝即抛，由 wf 归为 initial-publish
         // unknown（零点击、绝不重放），绝不假装成功。
         runPublishPlan: async (cmd, gateDeps) => {
           const why = policyDriftReason();
-          if (why) throw new Error('scheduled-policy-drift-before-initial-click:' + why);
+          if (why) {
+            const driftError = new Error('scheduled-policy-drift-before-initial-click:' + why);
+            driftError.publicationPreConsume = true;
+            driftError.publicationStage = 'scheduled-drift-before-initial-click';
+            throw driftError;
+          }
           return innerGate(cmd, gateDeps);
         },
         business, consumed: confirmationConsumed,
@@ -9052,7 +9229,44 @@ async function runScheduledPlan(businessInput, opts) {
         readManagementRow: drivers.readManagementRow, existingPlanIds,
       });
     } catch (error) {
-      res = { status: 'unknown', reason: 'scheduled-flow-exception:' + scheduledErrorText(error) };
+      // 消费/点击前的确定失败：必须同时具备调用链 preConsume 标记、独立阶段标记与
+      // 零消费/零点击证明；成立后在锁内新鲜重读并 durable 闭合为 preparation-stopped。
+      // 闭合失败（严格 proof 不可用、状态漂移、写盘错误）保持 unknown 且绝不重放，
+      // 也不落入后续通用 publish-unknown 写回；普通初始已点击异常仍走既有路径。
+      const reasonText = scheduledErrorText(error);
+      const preConsumeError = !!(error && error.publicationPreConsume === true
+        && typeof error.publicationStage === 'string' && error.publicationStage !== '');
+      if (preConsumeError) {
+        if (preConsumeRefusalIsZeroConsumption('pre-consume-refused', ATTEMPTS_FILE, frozen.confirmationId, {
+          preConsume: true, consumptionTouched: false, clickAttempted: false,
+          businessDate, planNumber, runId,
+        }, { strict: true })) {
+          return finishPreConsumeRefusal(reasonText, 'scheduled-pre-consume-refused-exception');
+        }
+        return result('unknown', 'pre-consume-refused-closure-failed:precondition-proof-unavailable'
+          + (reasonText ? ':' + reasonText : ''), {
+          planNumber, businessDate, runId, accountId: business.accountId,
+          noAction: true, noReplay: true,
+        });
+      }
+      res = { status: 'unknown', reason: 'scheduled-flow-exception:' + reasonText };
+    }
+    if (res && res.status === 'pre-consume-refused') {
+      const preConsumeStage = res.stage === 'pre-consume' && res.clickResult === null;
+      if (preConsumeStage) {
+        if (preConsumeRefusalIsZeroConsumption('pre-consume-refused', ATTEMPTS_FILE, frozen.confirmationId, {
+          preConsume: true, consumptionTouched: false, clickAttempted: false,
+          businessDate, planNumber, runId,
+        }, { strict: true })) {
+          return finishPreConsumeRefusal(res.reason, 'scheduled-pre-consume-refused');
+        }
+        return result('unknown', 'pre-consume-refused-closure-failed:precondition-proof-unavailable'
+          + (res.reason ? ':' + res.reason : ''), {
+          planNumber, businessDate, runId, accountId: business.accountId,
+          noAction: true, noReplay: true,
+        });
+      }
+      res = { ...res, status: 'unknown', reason: 'pre-consume-refused-but-consumed:' + (res.reason || 'unknown') };
     }
     if (res.status === 'refused' && res.reason === 'blocking-dialog-before-initial') {
       const reason = 'prepare-stopped:blocking-dialog-before-initial';

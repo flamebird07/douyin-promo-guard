@@ -1655,7 +1655,20 @@ function recordReopenOutcome(file, confirmationId, status) {
 // in-page evaluate, event sink) are injected so the real main-flow sequence is
 // testable offline; publishPlan below just wires the live browser state in.
 async function runPublishPlan(cmd, deps) {
-  const auth = validatePublishAuthorization(cmd, deps.latest, deps.configuredAccountId, deps.runId, deps.approvedFirstPlan, deps.contract);
+  let auth;
+  try {
+    auth = validatePublishAuthorization(cmd, deps.latest, deps.configuredAccountId, deps.runId, deps.approvedFirstPlan, deps.contract);
+  } catch (error) {
+    // Pre-consume stage evidence is attached ONLY to this authorization validation
+    // failure, which happens before consumePublicationOnce and before any click.
+    // consumePublicationOnce, dispatch, and final-handling failures below keep their
+    // original identity and are never marked as pre-consume.
+    if (error && typeof error === 'object') {
+      error.publicationPreConsume = true;
+      error.publicationStage = 'scheduled-authorization-before-consume';
+    }
+    throw error;
+  }
   const scope = { runId: auth.runId, businessDate: auth.businessDate, manifestHash: auth.manifestHash, maxPlansPerDay: configuredPlanCap(deps.contract) };
   if (auth.retryOfConfirmationId) {
     // Retry entitlement is NOT carried by the request: it is proven from the

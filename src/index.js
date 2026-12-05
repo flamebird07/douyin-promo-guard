@@ -76,36 +76,49 @@ function cmdCheck() {
 }
 
 async function cmdServe() {
+  const { createBootWaiter, DEFAULT_BOOT_WAIT_SECONDS } = require('./engine/boot-wait');
   const cfg = loadConfig();
   // 巡查后计划补发联动（2026-11-20 自 bill-manager 收编进本仓）：完整巡查周期后触发
   // plan-publisher/daily-plan-runner.cjs --run（独立进程+账本锁；发布默认停在人工确认；
   // daily-plan-config.json 未启用则不触发——fail-closed，与 Windows 生产同语义）。
   const onPlanRefill = createPlanRefillHook({ projectRoot: PROJECT_ROOT });
   const monitor = new Monitor(cfg, null, { onPollComplete: onPlanRefill });
-  // 每日开启调度器（2026-11-20 接线，对齐 Windows 生产语义）：enableSchedulerEnabled=true
-  // 时服务启动即登记每日开启任务，不依赖『开始监控』（HANDOFF Windows 生产行为）。
-  // 实际执行仍受 realMode+enableEnabled+时间窗门禁约束；失败只记日志，不阻塞控制台。
-  try {
-    const cf = (cfg.config.monitor && cfg.config.monitor.chengfang) || {};
-    if (cfg.ready && cf.enableSchedulerEnabled === true) {
-      const r = monitor.startEnableScheduler();
-      if (!r.ok && r.reason) log.warn(`每日开启调度器未登记: ${r.reason}`);
+  // 每日开启调度独立于值守，实际执行仍检查 realMode、enableEnabled 和时间窗。
+  const startEnableSchedulerAuto = () => {
+    try {
+      const cf = (cfg.config.monitor && cfg.config.monitor.chengfang) || {};
+      if (cfg.ready && cf.enableSchedulerEnabled === true) {
+        const r = monitor.startEnableScheduler();
+        if (!r.ok && r.reason) log.warn(`每日开启调度器未登记: ${r.reason}`);
+      }
+    } catch (e) {
+      log.warn(`每日开启调度器登记异常（不阻塞控制台）: ${e.message}`);
     }
-  } catch (e) {
-    log.warn(`每日开启调度器登记异常（不阻塞控制台）: ${e.message}`);
-  }
-  // 值守自动恢复（2026-11-21）：上次运行中值守在跑（patrolWanted=true，用户未点停止）
-  // → serve 启动即自动拉起。进程重启/部署/launchd 拉起都不丢值守；用户点「停止监控」
-  // 会清除期望（重启不复活）。失败只记日志，不阻塞控制台。
-  try {
-    if (cfg.ready && monitor._patrolWanted === true) {
-      const r = monitor.start();
-      log.info(r.ok && !r.alreadyRunning
-        ? `值守已自动恢复（上次运行中；活动店铺 ${r.activeShopCount} 家，启动即巡查）`
-        : `值守自动恢复跳过: ${r.reason || (r.alreadyRunning ? '已在运行' : '未知')}`);
+  };
+  // 到点时重新读取用户的值守意愿，保留等待期间的停止操作。
+  const resumePatrolAuto = () => {
+    try {
+      if (cfg.ready && monitor._patrolWanted === true) {
+        const r = monitor.start();
+        log.info(r.ok && !r.alreadyRunning
+          ? `值守已自动恢复（上次运行中；活动店铺 ${r.activeShopCount} 家，启动即巡查）`
+          : `值守自动恢复跳过: ${r.reason || (r.alreadyRunning ? '已在运行' : '未知')}`);
+      }
+    } catch (e) {
+      log.warn(`值守自动恢复异常（不阻塞控制台）: ${e.message}`);
     }
-  } catch (e) {
-    log.warn(`值守自动恢复异常（不阻塞控制台）: ${e.message}`);
+  };
+  // 用系统开机时长计算等待时间，服务在开机途中重启时只等剩余时间。
+  let bootWait;
+  if (cfg.ready && (monitor.enableSchedulerShouldRun() || monitor._patrolWanted === true)) {
+    bootWait = createBootWaiter(() => {
+      startEnableSchedulerAuto();
+      resumePatrolAuto();
+    });
+    const remainingMs = bootWait.start();
+    if (remainingMs > 0) {
+      log.info(`系统开机未满 ${DEFAULT_BOOT_WAIT_SECONDS} 秒，自动启动将等待约 ${Math.ceil(remainingMs / 1000)} 秒`);
+    }
   }
   const { server } = createUiServer(monitor, PORT);
   server.listen(PORT, '127.0.0.1', () => {
@@ -115,6 +128,7 @@ async function cmdServe() {
     }
   });
   const shutdown = () => {
+    bootWait?.cancel();
     // 进程关闭（SIGTERM/kickstart 部署/关机）≠ 用户停止：保留值守期望标记，
     // 重启后 serve 自动恢复值守（2026-11-21）。
     monitor.stop({ preserveWanted: true });

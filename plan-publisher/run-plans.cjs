@@ -309,55 +309,45 @@ function preConsumeZeroProofSameSnapshot(expected, actual) {
     let right;
     try {
       left = JSON.stringify(expected[name]);
-      right = JSON.stringify(actual[name]);
+      right = JSON.stringify(name !== 'consumed' && !Object.hasOwn(actual, name) ? {} : actual[name]);
     } catch (_) { return false; }
     if (left !== right) return false;
   }
   return true;
 }
 
-function loadPreConsumeZeroProofStore(attemptsFile, strict) {
-  // Distinguish a genuinely missing ledger from any read/format failure first. A default
-  // from the shared loader is never accepted as proof when the file actually exists.
-  let text = null;
-  let missing = false;
+function loadPreConsumeZeroProofStore(attemptsFile) {
+  let text;
   try { text = fs.readFileSync(attemptsFile, 'utf8'); }
   catch (error) {
-    if (error && error.code === 'ENOENT') missing = true;
-    else return { ok: false, reason: 'attempts-unreadable' };
+    if (!error || error.code !== 'ENOENT') return { ok: false, reason: 'attempts-unreadable' };
   }
-  if (missing) {
-    // Historical/manual entry keeps treating a missing ledger as zero consumption. The
-    // scheduled closure path opts into strict mode and must observe real three tables.
-    if (strict) return { ok: false, reason: 'attempts-missing' };
-    return { ok: true, missing: true, store: { consumed: {}, finalConsumed: {}, reopenConsumed: {} } };
-  }
-  let rawParsed = null;
-  try { rawParsed = JSON.parse(text); }
+  let rawParsed;
+  try { rawParsed = text === undefined ? { consumed: {} } : JSON.parse(text); }
   catch (_) { return { ok: false, reason: 'attempts-json-invalid' }; }
   if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
     return { ok: false, reason: 'attempts-store-unreadable' };
   }
   for (const name of PRE_CONSUME_ZERO_PROOF_MAPS) {
-    if (!Object.prototype.hasOwnProperty.call(rawParsed, name)
-      || !rawParsed[name] || typeof rawParsed[name] !== 'object' || Array.isArray(rawParsed[name])) {
+    // Match the production ledger: consumed is required in existing files, while
+    // absent final and reopen tables have no records. A present table must be valid.
+    if (name !== 'consumed' && !Object.hasOwn(rawParsed, name)) rawParsed[name] = {};
+    if (!Object.hasOwn(rawParsed, name) || !rawParsed[name] || typeof rawParsed[name] !== 'object' || Array.isArray(rawParsed[name])) {
       return { ok: false, reason: 'attempts-store-incomplete' };
     }
   }
   let verified = null;
   try { verified = guard.loadAttemptsStore(attemptsFile); }
   catch (_) { return { ok: false, reason: 'attempts-loader-failed' }; }
-  // The production loader returns the parsed store itself (plus a finalConsumed default);
-  // never guess an .ok/.store/.attempts wrapper here. The verified read must match the
-  // exact three-table snapshot analyzed above.
+  // Compare the production loader's validated read with the raw ledger's effective maps.
   if (!verified || typeof verified !== 'object' || Array.isArray(verified)
     || !preConsumeZeroProofSameSnapshot(rawParsed, verified)) {
     return { ok: false, reason: 'attempts-loader-mismatch' };
   }
-  return { ok: true, missing: false, store: rawParsed };
+  return { ok: true, store: rawParsed };
 }
 
-function preConsumeRefusalIsZeroConsumption(status, attemptsFile, confirmationId, phaseProof, opts) {
+function preConsumeRefusalIsZeroConsumption(status, attemptsFile, confirmationId, phaseProof) {
   if (status !== 'pre-consume-refused') return false;
   if (typeof confirmationId !== 'string' || confirmationId.trim() === '') return false;
   const p = phaseProof || {};
@@ -367,12 +357,13 @@ function preConsumeRefusalIsZeroConsumption(status, attemptsFile, confirmationId
   const planNumber = Number(p.planNumber);
   if (!Number.isInteger(planNumber) || planNumber < 1) return false;
   const runId = p.runId == null ? '' : String(p.runId);
-  const loaded = loadPreConsumeZeroProofStore(attemptsFile, !!(opts && opts.strict === true));
-  if (!loaded.ok) return false;
-  const store = loaded.store;
+  const loaded = loadPreConsumeZeroProofStore(attemptsFile);
+  return loaded.ok && preConsumeStoreHasZeroConsumption(loaded.store, confirmationId, businessDate, planNumber, runId);
+}
+
+function preConsumeStoreHasZeroConsumption(store, confirmationId, businessDate, planNumber, runId) {
   for (const name of PRE_CONSUME_ZERO_PROOF_MAPS) {
     const map = store[name];
-    if (!map || typeof map !== 'object' || Array.isArray(map)) return false;
     // Own-key existence is the proof boundary: a present key is never zero, even if null.
     if (Object.prototype.hasOwnProperty.call(map, confirmationId)) return false;
     for (const [key, record] of Object.entries(map)) {
@@ -1729,9 +1720,15 @@ function applyProvenPreInitialPolicyCancelClose(stateFile, attemptsFile, busines
   try { raw = JSON.parse(fs.readFileSync(stateFile, 'utf8')); }
   catch (error) { return { closed: false, reason: 'policy-cancel-close-state-unreadable:' + scheduledErrorText(error) }; }
   let attempts;
-  if (!fs.existsSync(attemptsFile)) return { closed: false, reason: 'policy-cancel-close-attempts-file-missing' };
-  try { attempts = JSON.parse(fs.readFileSync(attemptsFile, 'utf8')); }
-  catch (error) { return { closed: false, reason: 'policy-cancel-close-attempts-unreadable:' + scheduledErrorText(error) }; }
+  if (strictZeroProof) {
+    const loaded = loadPreConsumeZeroProofStore(attemptsFile);
+    if (!loaded.ok) return { closed: false, reason: 'policy-cancel-close-consumption-not-zero' };
+    attempts = loaded.store;
+  } else {
+    if (!fs.existsSync(attemptsFile)) return { closed: false, reason: 'policy-cancel-close-attempts-file-missing' };
+    try { attempts = JSON.parse(fs.readFileSync(attemptsFile, 'utf8')); }
+    catch (error) { return { closed: false, reason: 'policy-cancel-close-attempts-unreadable:' + scheduledErrorText(error) }; }
+  }
   const chk = provePreInitialPolicyCancelReadyZeroConsumption(raw, attempts, businessDate, closure);
   if (!chk.ok) return { closed: false, reason: 'policy-cancel-close-recheck-failed:' + chk.reason };
   const f = raw.active.frozen;
@@ -1740,12 +1737,10 @@ function applyProvenPreInitialPolicyCancelClose(stateFile, attemptsFile, busines
     const mismatch = preInitialPolicyCancelBindingMismatch(raw, chk, expected, businessDate);
     if (mismatch) return { closed: false, reason: 'policy-cancel-close-binding-mismatch:' + mismatch };
   }
-  // The final durable proof honors the caller's proof mode: scheduled pre-consume closure
-  // passes strictZeroProof, while historical paths keep the non-strict contract.
-  if (strictZeroProof && !preConsumeRefusalIsZeroConsumption('pre-consume-refused', attemptsFile, String(f.confirmationId), {
-    preConsume: true, consumptionTouched: false, clickAttempted: false,
-    businessDate: String(businessDate), planNumber: chk.planNumber, runId: chk.runId,
-  }, { strict: strictZeroProof })) {
+  // Recheck the just-read ledger under the scheduler lock before writing the closure.
+  if (strictZeroProof && !preConsumeStoreHasZeroConsumption(
+    attempts, String(f.confirmationId), String(businessDate), chk.planNumber, chk.runId,
+  )) {
     return { closed: false, reason: 'policy-cancel-close-consumption-not-zero' };
   }
   const c = closure || {};
@@ -9240,7 +9235,7 @@ async function runScheduledPlan(businessInput, opts) {
         if (preConsumeRefusalIsZeroConsumption('pre-consume-refused', ATTEMPTS_FILE, frozen.confirmationId, {
           preConsume: true, consumptionTouched: false, clickAttempted: false,
           businessDate, planNumber, runId,
-        }, { strict: true })) {
+        })) {
           return finishPreConsumeRefusal(reasonText, 'scheduled-pre-consume-refused-exception');
         }
         return result('unknown', 'pre-consume-refused-closure-failed:precondition-proof-unavailable'
@@ -9257,7 +9252,7 @@ async function runScheduledPlan(businessInput, opts) {
         if (preConsumeRefusalIsZeroConsumption('pre-consume-refused', ATTEMPTS_FILE, frozen.confirmationId, {
           preConsume: true, consumptionTouched: false, clickAttempted: false,
           businessDate, planNumber, runId,
-        }, { strict: true })) {
+        })) {
           return finishPreConsumeRefusal(res.reason, 'scheduled-pre-consume-refused');
         }
         return result('unknown', 'pre-consume-refused-closure-failed:precondition-proof-unavailable'

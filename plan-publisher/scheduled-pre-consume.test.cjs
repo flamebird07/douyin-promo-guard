@@ -29,7 +29,7 @@ function writeJson(file, value) {
   fs.writeFileSync(file, JSON.stringify(value));
 }
 
-async function run(mode) {
+async function run(mode, { ledger = 'two-tables' } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'verify-scheduled-closure-'));
   const projectRoot = path.resolve(__dirname, '..');
   const savedPrepare = wf.preparePlan;
@@ -40,9 +40,13 @@ async function run(mode) {
   let actualDispatches = 0;
   let stateAtGate = null;
   let failNextStateWrite = false;
+  const originalRead = fs.readFileSync;
   const originalRename = fs.renameSync;
+  const priorPlans = ledger === 'missing' ? 0 : 1;
+  const planNumber = priorPlans + 1;
   try {
     const paths = shopProfile.shopStatePaths({ shop: name, accountId }, root, { legacy: false });
+    const attemptsContents = () => fs.existsSync(paths.attemptsFile) ? fs.readFileSync(paths.attemptsFile, 'utf8') : null;
     const first = {
       planNumber: 1,
       businessDate: date,
@@ -51,18 +55,19 @@ async function run(mode) {
       status: 'success',
       at: new Date(now - 60_000).toISOString(),
     };
-    writeJson(paths.attemptsFile, {
-      consumed: { 'synthetic-first': first },
-      finalConsumed: { 'synthetic-first': first },
-      reopenConsumed: {},
-    });
+    if (priorPlans) {
+      const attempts = { consumed: { 'synthetic-first': first } };
+      if (ledger !== 'initial-only') attempts.finalConsumed = { 'synthetic-first': first };
+      if (ledger === 'three-tables') attempts.reopenConsumed = {};
+      writeJson(paths.attemptsFile, attempts);
+    }
     writeJson(paths.stateFile, {
       ...wf.newDayState(date),
-      plans: [{ planNumber: 1, status: 'success', planId: '1888999900001235', manifestHash: first.manifestHash }],
+      plans: priorPlans ? [{ planNumber: 1, status: 'success', planId: '1888999900001235', manifestHash: first.manifestHash }] : [],
     });
     writeJson(paths.publishedFile, {
       publishedIds: [],
-      plans: [{ planId: '1888999900001235', date }],
+      plans: priorPlans ? [{ planId: '1888999900001235', date }] : [],
     });
     if (mode === 'historical-unknown') {
       const oldDate = '2026-11-28';
@@ -73,13 +78,13 @@ async function run(mode) {
       writeJson(paths.stateFile, old);
     }
     const initialState = fs.readFileSync(paths.stateFile, 'utf8');
-    const initialAttempts = fs.readFileSync(paths.attemptsFile, 'utf8');
+    const initialAttempts = attemptsContents();
     wf.preparePlan = async args => {
       preparationCalls++;
-      assert.equal(args.planNumber, 2);
+      assert.equal(args.planNumber, planNumber);
       const frozen = {
         planNumber: args.planNumber, accountId, businessDate: date, runId: args.runId,
-        planName: date + '_离线_2', confirmationId: 'synthetic-second', nonce: 'synthetic-nonce',
+        planName: date + '_离线_' + planNumber, confirmationId: 'synthetic-target', nonce: 'synthetic-nonce',
         productIds, productsPerPlan: productIds.length, roi: 15, dailyBudget: 300,
         commissionIncluded: true, directPay: false, boundAccounts,
       };
@@ -98,7 +103,7 @@ async function run(mode) {
         { ...business, boundAccounts, productsPerPlan: productIds.length },
         {
           ...opts, loadConfig: () => configured, projectRoot, stateRoot: root, businessDate: date,
-          nowMs: () => now, planNumber: 2, plansPerShopPerDay: 2,
+          nowMs: () => now, planNumber, plansPerShopPerDay: 2,
           autoConfirm: true, dailyBudget: 300, policy, policyProvider: () => policy,
           readAccountInPage: readAccount,
           readAccount,
@@ -112,15 +117,44 @@ async function run(mode) {
             publishGateCalls++;
             if (mode === 'target-key') {
               const record = readJson(paths.attemptsFile);
-              record.reopenConsumed['synthetic-second'] = null;
+              record.reopenConsumed = { 'synthetic-target': null };
               writeJson(paths.attemptsFile, record);
             }
+            if (mode === 'invalid-reopen-table' || mode === 'invalid-final-table') {
+              const record = readJson(paths.attemptsFile);
+              if (mode === 'invalid-reopen-table') record.reopenConsumed = [];
+              else record.finalConsumed = null;
+              writeJson(paths.attemptsFile, record);
+            }
+            if (mode === 'missing-required-table') {
+              const record = readJson(paths.attemptsFile);
+              delete record.consumed;
+              writeJson(paths.attemptsFile, record);
+            }
+            if (mode === 'invalid-json') fs.writeFileSync(paths.attemptsFile, '{');
             if (mode === 'active-drift') {
               const record = readJson(paths.stateFile);
               record.active.frozen.confirmationId = 'different-frozen-identity';
               writeJson(paths.stateFile, record);
             }
             stateAtGate = fs.readFileSync(paths.stateFile, 'utf8');
+            if (mode === 'unreadable-ledger') {
+              fs.readFileSync = (file, ...args) => {
+                if (file === paths.attemptsFile) throw Object.assign(new Error('synthetic ledger EIO'), { code: 'EIO' });
+                return originalRead(file, ...args);
+              };
+            }
+            if (mode === 'ledger-changed-before-close') {
+              fs.readFileSync = (file, ...args) => {
+                if (file === paths.stateFile) {
+                  fs.readFileSync = originalRead;
+                  const record = readJson(paths.attemptsFile);
+                  record.reopenConsumed = { 'synthetic-target': { ...first, planNumber } };
+                  writeJson(paths.attemptsFile, record);
+                }
+                return originalRead(file, ...args);
+              };
+            }
             if (mode === 'write-error') failNextStateWrite = true;
             if (mode === 'uncertain-dispatch') actualDispatches++;
             const error = new Error(prefix);
@@ -144,14 +178,17 @@ async function run(mode) {
       ...policy, time: '08:00', timezone: 'Asia/Shanghai', adapterRoot: projectRoot, stateRoot: root,
       login: { cookieWorkDir: root, cookieSourceDir: root }, shops: [shop],
     });
-    writeJson(path.join(dataDir, 'ledger.json'), { version: 1, days: { [date]: { shops: { [shop.id]: {
-      status: 'partial', plans: 1, entries: { '1': { planNumber: 1, status: 'success' } },
-    } } } } });
+    if (priorPlans) {
+      writeJson(path.join(dataDir, 'ledger.json'), { version: 1, days: { [date]: { shops: { [shop.id]: {
+        status: 'partial', plans: 1, entries: { '1': { planNumber: 1, status: 'success' } },
+      } } } } });
+    }
     const runner = createDailyRunner({
       configFile, dataDir, schedulerModule, nowMs: () => now,
-      deps: { runPlan: invoke, readDaySuccess: () => 1, discoverAccount: () => accountId },
+      deps: { runPlan: invoke, readDaySuccess: () => priorPlans, discoverAccount: () => accountId },
     });
     await runner.tick();
+    fs.readFileSync = originalRead;
     await runner.tick();
     const state = readJson(paths.stateFile);
     const entry = readJson(path.join(dataDir, 'ledger.json')).days[date].shops[shop.id];
@@ -159,28 +196,56 @@ async function run(mode) {
       mode, publisherResult: returned?.status, reason: returned?.reason,
       activeStatus: state.active?.status, priorSuccess: state.plans?.[0]?.status,
       closureFacts: state.preparationClosureFacts?.length || 0,
-      schedulerStatus: entry.status, schedulerEntry: entry.entries?.['2']?.status,
-      retryAttempts: entry.retry?.attempts || 0, publishGateCalls, actualDispatches,
-      preparationCalls, gateStatePreserved: stateAtGate != null && fs.readFileSync(paths.stateFile, 'utf8') === stateAtGate, stateUnchanged: fs.readFileSync(paths.stateFile, 'utf8') === initialState, attemptsUnchanged: fs.readFileSync(paths.attemptsFile, 'utf8') === initialAttempts,
+      schedulerStatus: entry.status, schedulerEntry: entry.entries?.[String(planNumber)]?.status,
+      retryAttempts: entry.retry?.attempts || 0, retryAt: entry.retry?.nextAt, publishGateCalls, actualDispatches,
+      preparationCalls, gateStatePreserved: stateAtGate != null && fs.readFileSync(paths.stateFile, 'utf8') === stateAtGate, stateUnchanged: fs.readFileSync(paths.stateFile, 'utf8') === initialState, attemptsUnchanged: attemptsContents() === initialAttempts,
     };
   } finally {
     wf.preparePlan = savedPrepare;
+    fs.readFileSync = originalRead;
     fs.renameSync = originalRename;
     fs.rmSync(root, { recursive: true, force: true });
   }
 }
 
-test('known pre-consume refusal: zero click, published first copy and ledger unchanged, new entry stops and backs off', async () => {
-  const got = await run('strict-no-consume');
-  assert.equal(got.publisherResult, 'preparation-stopped');
-  assert.equal(got.activeStatus, 'preparation-stopped');
-  assert.equal(got.closureFacts, 1);
-  assert.equal(got.schedulerStatus, 'unsubmitted');
-  assert.equal(got.retryAttempts, 1);
-  assert.equal(got.priorSuccess, 'success');
-  assert.equal(got.publishGateCalls, 1);
+for (const ledger of ['two-tables', 'missing', 'initial-only', 'three-tables']) {
+  test(`known pre-consume refusal with ${ledger} ledger stops and backs off without consuming`, async () => {
+    const got = await run('strict-no-consume', { ledger });
+    assert.equal(got.publishGateCalls, 1);
+    assert.equal(got.actualDispatches, 0);
+    assert.equal(got.publisherResult, 'preparation-stopped', got.reason);
+    assert.equal(got.activeStatus, 'preparation-stopped');
+    assert.equal(got.closureFacts, 1);
+    assert.equal(got.schedulerStatus, 'unsubmitted');
+    assert.equal(got.schedulerEntry, 'preparation-stopped');
+    assert.equal(got.retryAttempts, 1);
+    assert.ok(Date.parse(got.retryAt) > now);
+    assert.equal(got.priorSuccess, ledger === 'missing' ? undefined : 'success');
+    assert.equal(got.attemptsUnchanged, true);
+  });
+}
+
+for (const mode of ['invalid-reopen-table', 'invalid-final-table', 'missing-required-table', 'invalid-json', 'unreadable-ledger']) {
+  test(`${mode} cannot prove zero consumption`, async () => {
+    const got = await run(mode);
+    assert.equal(got.publisherResult, 'unknown');
+    assert.match(got.reason, /precondition-proof-unavailable/);
+    assert.equal(got.closureFacts, 0);
+    assert.equal(got.gateStatePreserved, true);
+    assert.equal(got.publishGateCalls, 1);
+    assert.equal(got.actualDispatches, 0);
+  });
+}
+
+test('a consumption record found during the locked closure recheck preserves the ready state', async () => {
+  const got = await run('ledger-changed-before-close');
+  assert.equal(got.publisherResult, 'unknown');
+  assert.match(got.reason, /policy-cancel-close-recheck-failed:reopenConsumed-consumption-for-confirmation/);
+  assert.equal(got.activeStatus, 'ready-awaiting-confirmation');
+  assert.equal(got.closureFacts, 0);
+  assert.equal(got.gateStatePreserved, true);
+  assert.equal(got.attemptsUnchanged, false);
   assert.equal(got.actualDispatches, 0);
-  assert.equal(got.attemptsUnchanged, true);
 });
 
 test('existing target key including null preserves the original record', async () => {
@@ -198,6 +263,7 @@ test('existing target key including null preserves the original record', async (
 test('active drift preserves disk and does not overwrite', async () => {
   const got = await run('active-drift');
   assert.equal(got.publisherResult, 'unknown');
+  assert.match(got.reason, /policy-cancel-close-recheck-failed|policy-cancel-close-binding-mismatch/);
   assert.equal(got.closureFacts, 0);
   assert.equal(got.schedulerStatus, 'unknown');
   assert.equal(got.retryAttempts, 0);
@@ -210,6 +276,7 @@ test('active drift preserves disk and does not overwrite', async () => {
 test('write EIO preserves the original record', async () => {
   const got = await run('write-error');
   assert.equal(got.publisherResult, 'unknown');
+  assert.match(got.reason, /persist-error:synthetic state EIO/);
   assert.equal(got.closureFacts, 0);
   assert.equal(got.schedulerStatus, 'unknown');
   assert.equal(got.retryAttempts, 0);

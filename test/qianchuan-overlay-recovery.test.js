@@ -24,6 +24,7 @@ const {
   watchChengfangControlsForManualReview,
   openChengfangShop,
 } = require('../src/adapters/chengfang-reader');
+const { ensureQianchuanAccountView } = require('../src/adapters/qianchuan-reader');
 const { DataGuardError } = require('../src/lib/errors');
 
 const QC_URL = 'https://qianchuan.jinritemai.com/overall-prom';
@@ -341,6 +342,43 @@ test('已知介绍浮窗：唯一X可关闭，二次观察消失才算完成', a
   assert.equal(intro.wrap.removed, true);
   const after = runInPage(handleChengfangOverlayInPage, { click: false }, { document: dom.document, url: QC_URL });
   assert.equal(after.state, 'none');
+});
+
+function accountReadinessPage(dom, ready) {
+  const page = makePage({ url: 'https://qianchuan.jinritemai.com/home', dom });
+  const evaluate = page.evaluate;
+  page.evaluate = async (fn, arg) => {
+    if (fn.name === 'readQianchuanAccountViewInPage') {
+      return { href: page.url(), accountContent: ready(), popup: { present: false } };
+    }
+    return evaluate(fn, arg);
+  };
+  return page;
+}
+
+test('千川等待账户卡片时使用通用关闭器，确认浮窗消失后重新取数', async () => {
+  const dom = makeDom();
+  const intro = addIntro(dom.root);
+  const page = accountReadinessPage(dom, () => intro.wrap.removed);
+
+  const result = await ensureQianchuanAccountView(page, { name: '测试店' }, {
+    readinessTimeoutMs: 1000, readinessIntervalMs: 100,
+  });
+
+  assert.deepEqual(result, { switched: false });
+  assert.equal(intro.closes[0].clicked, 1);
+  assert.equal(intro.wrap.removed, true);
+});
+
+test('千川等待账户卡片时遇未知浮窗，停止且不点击跳过', async () => {
+  const dom = makeDom();
+  const modal = addUnknownModal(dom.root);
+  const skip = new FakeNode('button', {}, '跳过');
+  modal.appendChild(skip);
+  const page = accountReadinessPage(dom, () => false);
+
+  await assert.rejects(ensureQianchuanAccountView(page, { name: '测试店' }), /通用浮窗检查受阻/);
+  assert.equal(skip.clicked, 0);
 });
 
 test('点击后未消失：如实失败，不伪造关闭', async () => {

@@ -80,49 +80,6 @@ const DEFAULT_READINESS_INTERVAL_MS = 3000;
 // maxAttempts = ceil(timeout/interval)+1，并夹到 [1, MAX_READINESS_ATTEMPTS]。
 const MAX_READINESS_ATTEMPTS = 1000;
 
-// 2026-11-21 通用浮窗清扫（用户指令：出现的浮窗立即点掉——优先「跳过」，其次右上角叉）。
-// 仅点文本/标签明确匹配的控件（最深叶子优先），危险业务文本守卫；零猜测。
-function qcOverlaySweepInPage(opts) {
-  const maxClicks = (opts && Number.isInteger(opts.maxClicks)) ? opts.maxClicks : 3;
-  const visible = (el) => {
-    try { const r = el.getBoundingClientRect(); if (!(r.width > 0 && r.height > 0)) return false; const cs = getComputedStyle(el); return cs.visibility !== 'hidden' && cs.display !== 'none'; } catch (_) { return false; }
-  };
-  const txt = (el) => String(el.textContent || '').replace(/s+/g, ' ').trim();
-  const SKIP_RE = /^(跳过|跳过引导|我知道了|知道了|关闭|不再提示|以后再说|暂不|暂不开启|×|✕)$/;
-  const closeHint = (el) => {
-    const cls = String((el.className && el.className.baseVal !== undefined) ? el.className.baseVal : (el.className || ''));
-    const al = String((el.getAttribute && el.getAttribute('aria-label')) || '');
-    return /close|Close|关闭|叉|dialog-close|modal-close|icon[-_]?close/i.test(cls + ' ' + al);
-  };
-  const DANGER = /(删除|暂停|终止|不可恢复|确认发布|提交|报名|去开启|立即投放|授权登录|扫码登录|重新登录)/;
-  const depth = (el) => { let d = 0; let n = el; while (n && n !== document.body) { d += 1; n = n.parentElement; } return d; };
-  const all = Array.prototype.slice.call(document.querySelectorAll('button, a, [role="button"], span, div, svg, i, em')).filter(visible);
-  const picked = [];
-  for (const el of all) {
-    if (picked.length >= maxClicks * 3) break;
-    const t = txt(el);
-    const isSkip = SKIP_RE.test(t);
-    const isClose = !isSkip && t.length === 0 && closeHint(el);
-    if (!isSkip && !isClose) continue;
-    let root = el;
-    for (let i = 0; i < 8 && root && root !== document.body; i++) {
-      const cls = String((root.className && root.className.baseVal !== undefined) ? root.className.baseVal : (root.className || ''));
-      if (/modal|popup|dialog|guide|tour|drawer|mask|backdrop|wrap/i.test(cls)) break;
-      root = root.parentElement || root;
-    }
-    if (DANGER.test(txt(root)) || DANGER.test(t)) continue;
-    picked.push({ el, kind: isSkip ? 'skip' : 'close', text: t.slice(0, 12), d: depth(el) });
-  }
-  picked.sort((a, b) => (a.kind === b.kind ? b.d - a.d : (a.kind === 'skip' ? -1 : 1)));
-  let clicked = 0;
-  const actions = [];
-  for (const p of picked) {
-    if (clicked >= maxClicks) break;
-    try { p.el.click(); clicked += 1; actions.push({ kind: p.kind, text: p.text }); } catch (_) {}
-  }
-  return { clicked, actions };
-}
-
 // SWITCH-CLICK-RETRY-20261103：切至账户视图点击的**有界**重试上限（只对非遮挡类瞬时错误）。
 // 独立计数，不复用 attempt；同时受 maxAttempts/deadline 双重约束，绝不放大点击次数。
 const SWITCH_CLICK_MAX_RETRIES = 2;
@@ -914,6 +871,7 @@ async function ensureQianchuanAccountView(target, shopCfg, opts = {}) {
   let switched = false;
   let popupClosed = false;
   let guideDismissed = false;
+  let sharedOverlayDismissed = false;
   let blockedSwitchUrl = null;
   // SWITCH-CLICK-RETRY-20261103：独立的有界重试计数（只对非遮挡类瞬时错误）。
   let switchClickRetries = 0;
@@ -1004,12 +962,32 @@ async function ensureQianchuanAccountView(target, shopCfg, opts = {}) {
         return fail(`千川营销弹窗关闭未执行（${String(closed.popup.reason || 'unknown')}）：未点击业务按钮`);
       }
     }
+    // 等账户卡片及切换按钮时，复用乘方的通用浮窗处理。旧弹窗与店铺引导
+    // 优先由上面的专用合约处理；关闭后须重新观察页面，不能使用关闭前的读数。
+    if (!closedThisRound && !popup.present && (shopView || !view.accountContent)
+        && nowFn() < deadline) {
+      let overlay;
+      try {
+        overlay = await closeKnownQianchuanOverlays(target, Math.max(0, deadline - nowFn()));
+      } catch (_) {
+        return fail('千川通用浮窗检查失败：未继续操作账户视图');
+      }
+      if (target.url() !== before) return fail('千川浮窗检查期间发生导航：未取得账户数据');
+      if (overlay.state !== 'none' && overlay.state !== 'untrusted') {
+        return fail(`千川通用浮窗检查受阻（${overlay.state}）：未继续操作账户视图`);
+      }
+      if (overlay.dismissed) {
+        closedThisRound = true;
+        sharedOverlayDismissed = true;
+        reason = '千川已关闭浮窗，但账户视图尚未就绪：未取得账户数据';
+      }
+    }
     // 遮挡再观察：唯一已证安全营销弹窗可在店铺视图/切换按钮被浮层遮住（不可见）时
     // 关闭；或浮层已消失且店铺视图+切换按钮恢复。二者皆无 → fail-closed。
     if (blockedSwitchUrl !== null && !switched) {
       const shopRestored = view.shopView && view.switchPresent;
       // 刚关闭已证弹窗的那一轮允许继续等页面重渲染（只读观察，零点击，受尝试次数约束）。
-      if (!shopRestored && !closedThisRound && !popupClosed) {
+      if (!shopRestored && !closedThisRound && !popupClosed && !sharedOverlayDismissed) {
         return fail('千川受阻切换未取得同页店铺视图及唯一已证营销弹窗的新鲜证据：停止后续点击');
       }
     }
@@ -1047,15 +1025,6 @@ async function ensureQianchuanAccountView(target, shopCfg, opts = {}) {
           return fail('千川营销弹窗关闭后仍存在：停止后续点击，未点击业务按钮');
         }
         try {
-          // 2026-11-21：点击前先清浮窗（用户指令：出现即点掉）——浮窗挡住按钮会 10s 超时。
-          try {
-            for (let i = 0; i < 3; i++) {
-              const sw = await target.evaluate(qcOverlaySweepInPage, { maxClicks: 3 });
-              if (!sw || !sw.clicked) break;
-              console.warn('[qianchuan-reader] home overlay-sweep round ' + (i + 1) + ' clicked=' + sw.clicked);
-              await target.waitForTimeout(400);
-            }
-          } catch (_) { /* 清扫失败不阻塞原点击路径 */ }
           // 不强制点击；Playwright 的可见、启用和命中测试保护被遮挡的按钮。
           await button.click({ timeout: Math.min(timeoutMs, 10000) });
           switched = true;
@@ -1083,14 +1052,14 @@ async function ensureQianchuanAccountView(target, shopCfg, opts = {}) {
           const urlChanged = target.url() !== before;
           const popupStillOpen = !!(view.popup && view.popup.present);
           // 遮挡类（原有路径，行为不变）：TimeoutError + intercepts pointer events → 有界再观察。
-          if (!popupClosed && blockedSwitchUrl === null && error && error.name === 'TimeoutError'
+          if (!popupClosed && !sharedOverlayDismissed && blockedSwitchUrl === null && error && error.name === 'TimeoutError'
             && /intercepts pointer events/i.test(String(error.message)) && !urlChanged) {
             blockedSwitchUrl = before;
             reason = '千川视图切换被遮挡：未在有界再观察内确认并关闭唯一已证营销弹窗';
           } else if (urlChanged || isPageClosedError(error) || switched) {
             // 导航已发生 / 页面已关闭 / 已 switched：立即停，绝不重试。
             return failSwitch('千川“切至账户视图”按钮不可操作或切换导航失败：未尝试其他按钮');
-          } else if (popupStillOpen || blockedSwitchUrl !== null || popupClosed) {
+          } else if (popupStillOpen || blockedSwitchUrl !== null || popupClosed || sharedOverlayDismissed) {
             // 弹窗未证安全 / 遮挡再观察中 / 弹窗已关：维持原 fail-closed，不重试。
             return failSwitch('千川“切至账户视图”按钮不可操作或切换导航失败：未尝试其他按钮');
           } else if (isRetryableSwitchClickError(error) && switchClickRetries < SWITCH_CLICK_MAX_RETRIES) {
@@ -1573,7 +1542,7 @@ function collectQianchuanRowsInPage() {
 // ── 费用读取器 ────────────────────────────────────────────────────
 
 /**
- * POPUP-CLOSE-20261025：费用读取链路的已知介绍浮窗收口（只读复用，不重复造选择器）。
+ * 千川首页和费用读取共用乘方的白名单浮窗处理。
  * chengfang-reader 顶部 require 本模块，顶层反向 require 会成循环依赖；因此这里在
  * **读函数执行时** lazy require——彼时两模块均已完成初始化。已有关闭器
  * dismissKnownChengfangOverlays / handleChengfangOverlayInPage 支持千川首页 /home 路径上
@@ -1581,9 +1550,11 @@ function collectQianchuanRowsInPage() {
  * 并自带未知/多义/危险阻断、有限瞬态重读与点击后消失验证；本函数不扩大关闭范围、
  * 不点任何业务 CTA（投放乘方/开启货款直投）。
  */
-function closeKnownIntroOverlayAroundCostRead(target) {
+function closeKnownQianchuanOverlays(target, transientBudgetMs = 3000) {
   const { dismissKnownChengfangOverlays } = require('./chengfang-reader');
-  return dismissKnownChengfangOverlays({ page: target, maxRounds: 2 });
+  return dismissKnownChengfangOverlays({
+    page: target, maxRounds: 2, transientBudgetMs: Math.min(3000, transientBudgetMs),
+  });
 }
 
 function createQianchuanCostReader(p) {
@@ -1607,7 +1578,7 @@ function createQianchuanCostReader(p) {
         // 无浮窗时只多两次只读探针、零点击、零无条件固定等待；关闭不成功不声称成功，
         // 结果如实随返回值记录（introOverlay），不改变费用/周期/身份任何既有口径。
         const runOverlayClose = async () => {
-          try { return await closeKnownIntroOverlayAroundCostRead(target); } catch (_) { return null; }
+          try { return await closeKnownQianchuanOverlays(target); } catch (_) { return null; }
         };
         // 有界被动就绪等待（客户实测：卡片/周期延时导致 04:15、13:41 UTC 即刻漏读）：
         // 固定初等等待后仅在已打开页面上重读 DOM，等**同一轮**周期=当天且账户整体消耗卡可解析；

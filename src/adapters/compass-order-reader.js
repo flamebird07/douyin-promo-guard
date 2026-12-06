@@ -51,7 +51,7 @@ const {
 // 唯一可见 .ws-arrival-modal-wrap 拦截"成交订单数"点击）。本模块不写 Cookie、不改四层。
 const { dismissDoudianArrivalOverlay } = require('./doudian-arrival-overlay');
 
-const HOME_URL = 'https://fxg.jinritemai.com/ffa/mshop/homepage/index';
+const { openDoudianHomepage } = require('../lib/doudian-navigation');
 const ORDER_LABEL = '成交订单数';
 const OVERVIEW_TITLE = '经营概况';
 
@@ -600,7 +600,7 @@ function createCompassOrderReader(p) {
           const cookies = JSON.parse(fs.readFileSync(resolved.path, 'utf-8'));
           await ctx.addCookies(cookies);
           const pg = await ctx.newPage();
-          await pg.goto(HOME_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+          await openDoudianHomepage(pg);
           await pg.waitForTimeout(6000);
           const settled = await waitForDoudianHomepageSettled(pg, p);
           return { ctx, pg, settled };

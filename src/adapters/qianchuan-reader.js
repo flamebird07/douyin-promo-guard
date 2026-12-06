@@ -62,7 +62,7 @@ const {
   MAX_SETTLE_ATTEMPTS,
 } = require('../lib/settle-policy');
 
-const HOME_URL = 'https://fxg.jinritemai.com/ffa/mshop/homepage/index';
+const { HOME_URL, openDoudianHomepage } = require('../lib/doudian-navigation');
 const QC_HOME_MARKER = 'qianchuan.jinritemai.com';
 const CONSUME_LABEL = '账户整体消耗';
 
@@ -1178,7 +1178,7 @@ async function openQianchuanHome(loginCfg, shopCfg, opts = {}) {
         const cookies = JSON.parse(fs.readFileSync(resolved.path, 'utf-8'));
         await ctx.addCookies(cookies);
         const pg = await ctx.newPage();
-        await pg.goto(HOME_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+        await openDoudianHomepage(pg, { beforeAttempt: assertReadNotCancelled });
         await pg.waitForTimeout(5000);
         // R51：自动 SSO 中转（/login/common → 首页，实测 ~30s）不得在 5s 处被判伪过期。
         // 空首页不代表登录完成；地址与可见身份均就绪才继续。

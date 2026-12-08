@@ -57,6 +57,7 @@ test('弹窗分类：结构未知的确认弹窗 → unknown_confirm（不编造
 
 // ── 2026-09-15 真机实测：托管开启确认弹窗（互斥提示，【再想想】【确定】）──
 const SHOP_ENABLE_MEASURED = '为保证投放的唯一性，温馨提示您乘方投放时，受到互斥影响的放量投放-全域投放计划、标准投放计划将会暂停（如有）。同时小店随心推订单将被终止，终止后不可恢复。 再想想 确定';
+const SHOP_ENABLE_COST_CONTROL = '为保证投放的唯一性，温馨提示您乘方控成本开启后，受到互斥影响的放量投放-乘方计划、放量投放-全域计划将被暂停（如有）。同时小店随心推订单将被终止，终止后不可恢复。';
 
 test('弹窗分类：托管开启实测互斥提示 + shop_enable → shop_enable_confirm', () => {
   const r = classifyDialogText(SHOP_ENABLE_MEASURED, 'shop_enable');
@@ -567,4 +568,34 @@ test('托管开启：互斥弹窗出现在 batch_pause 上下文 → 阻断不�
   const c = await readClicks(page);
   assert.strictEqual(c.pauseClicks, 0, '暂停零点击');
   assert.strictEqual(c.okClicks, 0, '不得点击确定');
+});
+
+test('托管开启：乘方控成本弹窗仅用于托管开启，确认按钮只点击一次', async (t) => {
+  const browser = await launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(SWITCH_PAGE(`<div role="dialog" style="position:fixed;top:100px;left:0;width:400px;height:200px">
+      ${SHOP_ENABLE_COST_CONTROL}<button>再想想</button><button id="ok">确定</button></div>
+    <script>document.getElementById('ok').onclick = () => { window.__okClicks++; };</script>`));
+  const ctrl = createChengfangController({ loadWaitMs: 20, tabWaitMs: 10 });
+
+  for (const action of ['shop_disable', 'batch_pause', 'batch_enable']) {
+    assert.equal(classifyDialogText(SHOP_ENABLE_COST_CONTROL, action).kind, 'unexpected_confirm');
+    assert.equal((await ctrl.detectDanger({ page, expectedAction: action }))[0].kind, 'unexpected_confirm');
+    assert.equal((await ctrl.readConfirmDialog({ page, expectedAction: action })).kind, 'unexpected_confirm');
+    const confirmation = await page.evaluate(clickChengfangConfirmOkInPage, { action, expectedCount: null });
+    assert.equal(confirmation.ok, false);
+  }
+  assert.equal((await readClicks(page)).okClicks, 0);
+
+  const differentWarning = SHOP_ENABLE_COST_CONTROL.replace('小店随心推订单', '其他订单');
+  assert.equal(classifyDialogText(differentWarning + ' 再想想 确定', 'shop_enable').kind, 'unknown_confirm');
+  assert.equal(classifyDialogText(SHOP_ENABLE_COST_CONTROL, 'shop_enable').kind, 'shop_enable_confirm');
+  const result = await ctrl.clickRowSwitch({ page, planId: '123456', expectAction: 'shop_enable' });
+  assert.equal(result.confirm.kind, 'shop_enable_confirm');
+  assert.equal(result.confirm.submitted, true);
+  const clicks = await readClicks(page);
+  assert.equal(clicks.switchClicks, 1);
+  assert.equal(clicks.okClicks, 1);
+  assert.equal(clicks.deleteClicks, 0);
 });

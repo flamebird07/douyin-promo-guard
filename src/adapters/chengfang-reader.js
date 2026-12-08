@@ -978,8 +978,10 @@ function classifyDialogText(text, expectedAction) {
   }
 
   // 3b) 全店托管开启确认（2026-09-15 真机实测：互斥提示，按钮【再想想】【确定】）。
-  // 双锚点精确匹配，任一不满足 → 落入未知阻断；含"删除"字样已被上面分支拦截。
-  if (t.includes('为保证投放的唯一性') && t.includes('受到互斥影响') && t.includes('乘方投放')) {
+  // 2026-12-08 实测：乘方控成本新版弹窗按完整的互斥影响文案匹配。
+  if (t.includes('为保证投放的唯一性') && t.includes('受到互斥影响')
+    && (t.includes('乘方投放')
+      || t.includes('乘方控成本开启后，受到互斥影响的放量投放-乘方计划、放量投放-全域计划将被暂停（如有）。同时小店随心推订单将被终止，终止后不可恢复。'))) {
     if (expectedAction === 'shop_enable') {
       return { kind: 'shop_enable_confirm', text: t.slice(0, 200), count: null };
     }
@@ -1012,7 +1014,9 @@ function classifyDialogTextInPage(text, expectedAction) {
     if (expectedAction === 'shop_disable') return { kind: 'shop_disable_confirm', text: t.slice(0, 200), count: null };
     return { kind: 'unexpected_confirm', text: t.slice(0, 200) };
   }
-  if (t.includes('为保证投放的唯一性') && t.includes('受到互斥影响') && t.includes('乘方投放')) {
+  if (t.includes('为保证投放的唯一性') && t.includes('受到互斥影响')
+    && (t.includes('乘方投放')
+      || t.includes('乘方控成本开启后，受到互斥影响的放量投放-乘方计划、放量投放-全域计划将被暂停（如有）。同时小店随心推订单将被终止，终止后不可恢复。'))) {
     if (expectedAction === 'shop_enable') return { kind: 'shop_enable_confirm', text: t.slice(0, 200), count: null };
     return { kind: 'unexpected_confirm', text: t.slice(0, 200) };
   }
@@ -1057,7 +1061,9 @@ function detectChengfangDangerDialogInPage(expectedAction) {
         c = (expectedAction === 'shop_disable')
           ? { kind: 'shop_disable_confirm', text: t.slice(0, 200) }
           : { kind: 'unexpected_confirm', text: t.slice(0, 200) };
-      } else if (t.includes('为保证投放的唯一性') && t.includes('受到互斥影响') && t.includes('乘方投放')) {
+      } else if (t.includes('为保证投放的唯一性') && t.includes('受到互斥影响')
+        && (t.includes('乘方投放')
+          || t.includes('乘方控成本开启后，受到互斥影响的放量投放-乘方计划、放量投放-全域计划将被暂停（如有）。同时小店随心推订单将被终止，终止后不可恢复。'))) {
         c = (expectedAction === 'shop_enable')
           ? { kind: 'shop_enable_confirm', text: t.slice(0, 200) }
           : { kind: 'unexpected_confirm', text: t.slice(0, 200) };
@@ -1100,7 +1106,9 @@ function readChengfangConfirmDialogInPage(expectedAction) {
         kind = (expectedAction === 'batch_pause') ? 'batch_pause_confirm' : 'unexpected_confirm';
       } else if (/确定关闭乘方投放吗/.test(t)) {
         kind = (expectedAction === 'shop_disable') ? 'shop_disable_confirm' : 'unexpected_confirm';
-      } else if (t.includes('为保证投放的唯一性') && t.includes('受到互斥影响') && t.includes('乘方投放')) {
+      } else if (t.includes('为保证投放的唯一性') && t.includes('受到互斥影响')
+        && (t.includes('乘方投放')
+          || t.includes('乘方控成本开启后，受到互斥影响的放量投放-乘方计划、放量投放-全域计划将被暂停（如有）。同时小店随心推订单将被终止，终止后不可恢复。'))) {
         kind = (expectedAction === 'shop_enable') ? 'shop_enable_confirm' : 'unexpected_confirm';
       } else if (t.includes('确定') || t.includes('确认')) {
         kind = 'unknown_confirm';
@@ -1158,7 +1166,9 @@ function clickChengfangConfirmOkInPage({ action, expectedCount }) {
       const mPause = /确定要暂停\s*(\d+)\s*条计划吗/.exec(t);
       if (mPause) { count = Number(mPause[1]); kind = (expectedAction === 'batch_pause') ? 'batch_pause_confirm' : 'unexpected_confirm'; }
       else if (/确定关闭乘方投放吗/.test(t)) kind = (expectedAction === 'shop_disable') ? 'shop_disable_confirm' : 'unexpected_confirm';
-      else if (t.includes('为保证投放的唯一性') && t.includes('受到互斥影响') && t.includes('乘方投放')) kind = (expectedAction === 'shop_enable') ? 'shop_enable_confirm' : 'unexpected_confirm';
+      else if (t.includes('为保证投放的唯一性') && t.includes('受到互斥影响')
+        && (t.includes('乘方投放')
+          || t.includes('乘方控成本开启后，受到互斥影响的放量投放-乘方计划、放量投放-全域计划将被暂停（如有）。同时小店随心推订单将被终止，终止后不可恢复。'))) kind = (expectedAction === 'shop_enable') ? 'shop_enable_confirm' : 'unexpected_confirm';
       else if (t.includes('确定') || t.includes('确认')) kind = 'unknown_confirm';
       else kind = 'other';
     }
@@ -3253,7 +3263,7 @@ function createChengfangController(p) {
         throw new DataGuardError(`点击计划 ${planId} 行内开关失败（二次定位不一致）：${(r && r.reason) || '定位失败'}`);
       }
       await sleep(1500);
-      // 托管关闭实测有确认弹窗；开启弹窗未实测 → 出现未知确认弹窗时 submitConfirmIfPresent 会阻断
+      // 托管关闭和开启都走已知弹窗确认；未知确认弹窗由 submitConfirmIfPresent 阻断。
       const act = expectAction === 'shop_disable' ? 'shop_disable'
         : (expectAction === 'shop_enable' ? 'shop_enable' : 'row_toggle');
       const sub = await submitConfirmIfPresent({ page, expectedAction: act, expectedCount: null });

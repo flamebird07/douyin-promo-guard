@@ -538,6 +538,23 @@ test('主链路集成：低于阈值 + 回读 off → 周期评估进入 enable 
   assert.strictEqual(j.currentAdState, 'off');
 });
 
+test('0 单费比巡查保持观察，当日未完成的每日首查仍可启动停投计划', async (t) => {
+  const { mon, calls } = await setupMonitor(t, {
+    costCents: 0, orders: 0, adState: 'off', realMode: true,
+    monitorExt: {
+      chengfang: { scope: ['全店托管', '商品自选'], pauseEnabled: true, enableEnabled: true, enableSchedulerEnabled: true },
+    },
+  });
+  const patrol = await mon.pollOnce('test');
+  assert.equal(patrol.results[0].decision, DECISION.ZERO_ORDER_NO_PAUSE);
+  assert.equal(calls.enable, 0);
+  assert.equal(calls.pause, 0);
+
+  await mon._runShopEnablePhase(SHOP, { aborted: false }, '2026-09-12');
+  assert.equal(calls.enable, 1);
+  assert.equal(mon.getEnablePhaseRecord(SHOP.id, '2026-09-12').status, 'success');
+});
+
 test('主链路集成：低于阈值 + 回读 on → 零点击', async (t) => {
   const { mon, calls } = await setupMonitor(t, { costCents: 5000, adState: 'on' });
   const r = await mon.pollOnce('test');

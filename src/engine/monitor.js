@@ -2003,6 +2003,7 @@ class Monitor {
           shopId,
           data: rt.lastData,
           adState: rt.lastAdState,
+          planStatesByView: stateRead.planStatesByView || null,
           blocked: data.blocked || 'data',
           reason: data.reason,
           zeroClick: true,
@@ -2016,6 +2017,7 @@ class Monitor {
         shopId,
         data: rt.lastData,
         adState: rt.lastAdState,
+        planStatesByView: stateRead.planStatesByView || null,
         zeroClick: true,
       };
     } catch (e) {
@@ -3259,6 +3261,7 @@ class Monitor {
       // 正常结束：闭环审计（done 携带脱敏后的 blocked/status/reason/timeout/lastStep）。
       try {
         const doneEvent = { kind: 'ad-state-read', shopId: shopCfg.id, event: 'done', outcome: result && result.error ? 'error' : 'ok', lastStep, attempt: attempt + 1 };
+        if (result && result.planStatesByView) doneEvent.planStatesByView = result.planStatesByView;
         if (result && result.error) {
           const m = this._maskReadError(result.error, shopCfg.id);
           doneEvent.status = m.status;
@@ -3399,12 +3402,16 @@ class Monitor {
       if (session.readOnlyEmpty) {
         const freshIdentity = await verifyChengfangReadOnlyEmpty({ evidence: session.readOnlyEmpty, page, shopCfg });
         guard.checkControllerIdentity(freshIdentity, shopCfg);
-        return { state: mapAdStateFromSwitchRows([], { confirmedEmpty: true }), rows: [], identity: freshIdentity, balance, switchEvidence: null };
+        const planStatesByView = Object.fromEntries(tabs.map((tab) => [tab, { on: 0, off: 0, unknown: 0 }]));
+        return { state: mapAdStateFromSwitchRows([], { confirmedEmpty: true }), rows: [], identity: freshIdentity, balance, switchEvidence: null, planStatesByView };
       }
       const rows = [];
+      const planStatesByView = {};
       let sawTab = false;
       let emptyEvidence = true;
       for (const tab of tabs) {
+        const counts = { on: 0, off: 0, unknown: 0 };
+        planStatesByView[tab] = counts;
         let tabRefreshOk = false;
         if (controller.refreshView) {
           let rf;
@@ -3475,6 +3482,8 @@ class Monitor {
               seenIds.add(idKey);
               rowsInTab += 1;
               rows.push({ id: r.id, switchChecked: r.switchChecked });
+              const switchState = r.switchChecked === true ? 'on' : (r.switchChecked === false ? 'off' : 'unknown');
+              counts[switchState] += 1;
             }
           }
           // 页码以读取器实际 activePage 为准（pageNo 缺失不得退回本地计数掩盖重复页）
@@ -3543,7 +3552,7 @@ class Monitor {
         switchEvidence = { kind: 'unrecognized_switches', rowsTotal: rows.length, unrecognizedRows: badIdx.length, sampleRowIndexes: badIdx.slice(0, 5) };
       }
       // 透出本轮回读的页面身份（供账户映射自动建立使用；不改变既有状态语义）
-      return { state, rows, identity, balance, switchEvidence };
+      return { state, rows, identity, balance, switchEvidence, planStatesByView };
     } catch (e) {
       const reason = e.reason || e.message;
       const isIdentity = /身份/.test(String(reason));

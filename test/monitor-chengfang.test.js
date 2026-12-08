@@ -1218,6 +1218,28 @@ test('每日开启前置门：adBelief 持久化（重启后保留，跨进程�
 
 // ── 千川可用余额（2026-09-27，账户级只读展示字段）─────────────────────────
 
+test('乘方只读回读按视图统计开启与暂停计划', async (t) => {
+  const { monitor, track } = await setupChengfangMonitor(t, {
+    costCents: 0,
+    orders: 0,
+    fixture: {
+      plans: {
+        '全店托管': [TUOGUAN_PLAN],
+        '商品自选': [ZIXUAN_PLANS(1)[0], ZIXUAN_CLOSED(2)[1]],
+      },
+    },
+  });
+  monitor._readAdState = null;
+  const result = await monitor.refreshShopData(SHOP.id);
+  assert.equal(result.ok, true);
+  assert.equal(result.adState, 'mixed');
+  assert.deepEqual(result.planStatesByView, {
+    '全店托管': { on: 1, off: 0, unknown: 0 },
+    '商品自选': { on: 1, off: 1, unknown: 0 },
+  });
+  assert.equal(switchClicks(track.clickLog).length, 0);
+});
+
 test('余额展示字段：refreshShopData 后进入 shopRows/today；本轮失败→未知；费用/广告状态/零动作不受影响', async (t) => {
   const { monitor } = await setupChengfangMonitor(t, {
     costCents: 100, orders: 100,

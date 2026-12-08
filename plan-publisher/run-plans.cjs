@@ -4395,16 +4395,42 @@ function createCatalogTransport(getPage, accountId) {
     attachedPage = page;
     return true;
   }
-  async function recordNumericPage(response, request, meta) {
-    const json = await response.json();
-    if (!isCurrentBinding(request, meta) || json?.status_code !== 0
-      || json.data?.pagination?.page !== meta.numericPage) return;
+  function numericResponseCardIds(json, pageNumber) {
+    if (json?.status_code !== 0 || json.data?.pagination?.page !== pageNumber) return null;
     const rows = json.data.productListInfos;
-    if (!Array.isArray(rows) || !rows.length) return;
+    if (!Array.isArray(rows) || !rows.length) return null;
     const ids = rows.map(row => row?.productInfo?.id);
     if (ids.some(id => typeof id !== 'string' || !/^\d{15,20}$/.test(id))
-      || new Set(ids).size !== ids.length) return;
-    meta.numericCardIds = ids.sort().join(',');
+      || new Set(ids).size !== ids.length) return null;
+    return ids.sort().join(',');
+  }
+  async function recordNumericPage(response, request, meta) {
+    const cardIds = numericResponseCardIds(await response.json(), meta.numericPage);
+    if (isCurrentBinding(request, meta)) meta.numericCardIds = cardIds;
+  }
+  function numericRequestsSince(firstSeq, pageNumber) {
+    return [...requestMeta].filter(([, meta]) => meta.seq >= firstSeq && meta.numericPage === pageNumber);
+  }
+  // The picker sometimes advances its page label without receiving the catalog response.
+  // Replay only the single observed, unanswered GET in the same browser context. The
+  // caller must still re-read the exact page and compare the response against the DOM.
+  async function rereadUnansweredNumericPage(firstSeq, pageNumber, timeout) {
+    const matching = numericRequestsSince(firstSeq, pageNumber);
+    if (matching.length !== 1 || typeof attachedPage?.request?.get !== 'function') return;
+    const [[request, meta]] = matching;
+    if (meta.httpStatus != null || meta.numericRereadStarted) return;
+    meta.numericRereadStarted = true;
+    let response;
+    try {
+      response = await attachedPage.request.get(meta.url, { timeout, maxRedirects: 0 });
+      if (response.status() !== 200) return;
+      const cardIds = numericResponseCardIds(await response.json(), pageNumber);
+      if (isCurrentBinding(request, meta)) meta.numericRereadCardIds = cardIds;
+    } catch (_) {
+      // Keep the original landing refusal if the read-only retry cannot establish proof.
+    } finally {
+      if (response) await response.dispose().catch(() => {});
+    }
   }
   async function processResponse(response) {
     let request; try { request = response.request(); } catch (_) { return; }
@@ -4465,10 +4491,13 @@ function createCatalogTransport(getPage, accountId) {
     },
     numericPageMatches(firstSeq, pageNumber, cardIds) {
       if (!attachedPage || !cardIds) return false;
-      const matching = [...requestMeta.values()].filter(meta =>
-        meta.seq >= firstSeq && meta.numericPage === pageNumber);
-      return matching.length === 1 && matching[0].numericCardIds === cardIds;
+      const matching = numericRequestsSince(firstSeq, pageNumber);
+      if (matching.length !== 1) return false;
+      const [[, meta]] = matching;
+      // An original response arriving after the reread takes precedence.
+      return (meta.httpStatus == null ? meta.numericRereadCardIds : meta.numericCardIds) === cardIds;
     },
+    rereadUnansweredNumericPage,
     async flush() { try { await processing; } catch (_) {} },
     anomaly() { return anomalies.length ? anomalies[0].reason : null; },
     batchesForTab(tab) { const t = String(tab); return batches.filter(b => b.epoch === drawerEpoch && b.tab === t); },
@@ -5104,14 +5133,15 @@ function createRealDrivers(ctx) {
         snap: await page.evaluate(drawerSnapshotInPage),
       };
     };
-    const advanceReady = x => !!(x && x.obs && x.obs.pagination && x.obs.pagination.currentPage === nextPage
+    const landingScopeReady = x => !!(x && x.obs && x.obs.pagination && x.obs.pagination.currentPage === nextPage
       && x.result && x.result.ok === true && x.result.currentPage === nextPage
       && String(x.result.accountId) === String(accountId)
       && x.result.footerSelectedCount === effective.selectedCount
       && x.result.footerRemainingCapacity === effective.remainingCapacity
       && Array.isArray(x.result.checkedIds) && x.result.checkedIds.every(id => selectedIds.includes(id))
-      && x.snap && x.snap.ok === true && categoryIsActive(x.snap, '全部') && listPageComplete(x.snap)
-      && numericCardsLanded(x.snap, beforeIds, firstRequestSeq, nextPage));
+      && x.snap && x.snap.ok === true && categoryIsActive(x.snap, '全部') && listPageComplete(x.snap));
+    const advanceReady = x => landingScopeReady(x)
+      && numericCardsLanded(x.snap, beforeIds, firstRequestSeq, nextPage);
     function confirmLanding(after) {
       const activeAfter = (after.snap.activeTabs || []).map(x => String(x).replace(/\s/g, '')).sort().join('|');
       if (activeBefore !== activeAfter) throw new Error('numeric-leaf-category-drift');
@@ -5145,6 +5175,11 @@ function createRealDrivers(ctx) {
           return confirmLanding(after);
         } catch (_) { /* fall through to original timeout evidence */ }
         try { last = await readAdvance(); } catch (_) {}
+        if (advanceReady(last)) return confirmLanding(last);
+      }
+      if (landingScopeReady(last) && Number(last.snap.spinnerCount || 0) === 0) {
+        await transport.rereadUnansweredNumericPage(firstRequestSeq, nextPage, Math.min(nativeTimeoutMs, 5000));
+        try { last = await readAdvance(); } catch (_) { /* original timeout stays authoritative */ }
         if (advanceReady(last)) return confirmLanding(last);
       }
       try {

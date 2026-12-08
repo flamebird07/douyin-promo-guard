@@ -57,8 +57,13 @@ function lateGuidePagerHost(cfg = {}) {
   };
   const root = () => ({ order: 0, kind: 'clib', content: '新手引导 下一步', label: '下一步', disabled: false });
   const events = new EventEmitter();
+  const catalogRereads = [];
   const pageObj = { on: events.on.bind(events), removeListener: events.removeListener.bind(events), url: () => 'https://qianchuan.jinritemai.com/uni-creation/overall-product-multi?aavid=1234567890',
     isClosed: () => false,
+    request: { get: async (url, options) => {
+      catalogRereads.push({ url, options });
+      return { status: () => 200, json: async () => cfg.catalogRereadBody?.(url), dispose: async () => {} };
+    } },
     screenshot: async ({ path: screenshotPath, timeout }) => { screenshotCalls++; screenshotTimeout = timeout; fs.writeFileSync(screenshotPath, 'synthetic screenshot'); },
     evaluate: async (fn, arg) => {
     if (fn === rp.drawerSnapshotInPage) return drawerSnap();
@@ -112,11 +117,11 @@ function lateGuidePagerHost(cfg = {}) {
     if (fn === c.actionApply) { submitClicks++; closed = true; return { clicked: true }; }
     if (fn === c.pageApply) {
       if (!arg || arg.mode !== 'click' || arg.expectKind !== 'number' || arg.expectPage !== page + 1) throw new Error('host generic pageApply received a non next-number instruction ' + JSON.stringify(arg));
-      if (cfg.catalogStatus) {
+      if (cfg.catalogStatus || cfg.unansweredCatalogPage === page + 1) {
         const targetPage = page + 1;
         const request = { method: () => 'GET', url: () => rp.CATALOG_ORIGIN + rp.CATALOG_PATH + '?aavid=' + acct + '&tab=1&page=' + targetPage };
         events.emit('request', request);
-        events.emit('response', {
+        if (cfg.unansweredCatalogPage !== targetPage) events.emit('response', {
           request: () => request, status: () => cfg.catalogStatus,
           json: async () => cfg.catalogBody?.(targetPage),
         });
@@ -136,7 +141,7 @@ function lateGuidePagerHost(cfg = {}) {
     persistFlags: async () => { flagSaves++; return { saved: true, count: 0 }; },
   });
   return { page: pageObj, dayState, driver,
-    state: () => ({ submitClicks, selectCalls, leafClickCalls, nextClickCalls, readCalls, screenshotCalls, screenshotTimeout, page, closed, cursorPage: dayState.cursor.page, guideSteps, cookieSaves, flagSaves }),
+    state: () => ({ submitClicks, selectCalls, leafClickCalls, nextClickCalls, readCalls, screenshotCalls, screenshotTimeout, catalogRereads, page, closed, cursorPage: dayState.cursor.page, guideSteps, cookieSaves, flagSaves }),
     run: () => driver.browseProducts({ selectedIds: baseIds.slice(), needed: capacity, categories: [cat], onProgress: async () => {} }) };
 }
 
@@ -439,6 +444,58 @@ test('numeric pager scans past an identical adjacent page when the target respon
   assert.equal(h.state().leafClickCalls, 2);
   assert.equal(h.state().cursorPage, 3);
   assert.equal(h.state().selectCalls, 30);
+});
+
+test('numeric pager recovers an unanswered target-page request without another pager click', async () => {
+  const firstPageIds = Array.from({ length: 20 }, (_, i) => '384581162524855' + String(1000 + i));
+  const thirdPageIds = Array.from({ length: 10 }, (_, i) => '384581162524855' + String(3000 + i));
+  const h = lateGuidePagerHost({
+    page1Ids: firstPageIds, page2Ids: firstPageIds, page3Ids: thirdPageIds,
+    unansweredCatalogPage: 2, timeoutMs: 1,
+    catalogRereadBody: url => ({
+      status_code: 0,
+      data: {
+        pagination: { page: Number(new URL(url).searchParams.get('page')) },
+        productListInfos: firstPageIds.map(id => ({ productInfo: { id } })),
+      },
+    }),
+  });
+  const result = await h.run();
+  assert.equal(result.ok, true, result.reason);
+  assert.deepEqual(result.selectedIds, [...firstPageIds, ...thirdPageIds]);
+  const state = h.state();
+  assert.equal(state.catalogRereads.length, 1);
+  assert.equal(new URL(state.catalogRereads[0].url).searchParams.get('page'), '2');
+  assert.deepEqual(state.catalogRereads[0].options, { timeout: 1, maxRedirects: 0 });
+  assert.equal(state.leafClickCalls, 2);
+  assert.equal(state.cursorPage, 3);
+});
+
+test('numeric pager refuses repeated cards when the retry returns a different page or list', async (t) => {
+  const firstPageIds = Array.from({ length: 20 }, (_, i) => '384581162524855' + String(1000 + i));
+  for (const [page, ids] of [[1, firstPageIds], [2, firstPageIds.slice(1)]]) {
+    await t.test(`response page ${page}, ${ids.length} products`, async () => {
+      const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'numeric-pager-reread-'));
+      try {
+        const h = lateGuidePagerHost({
+          page1Ids: firstPageIds, page2Ids: firstPageIds, unansweredCatalogPage: 2,
+          timeoutMs: 1, projectRoot,
+          catalogRereadBody: () => ({
+            status_code: 0,
+            data: { pagination: { page }, productListInfos: ids.map(id => ({ productInfo: { id } })) },
+          }),
+        });
+        await assert.rejects(h.run(), /numeric-leaf-page-advance-timeout/);
+        const state = h.state();
+        assert.equal(state.catalogRereads.length, 1);
+        assert.equal(state.leafClickCalls, 1);
+        assert.equal(state.cursorPage, 1);
+        assert.equal(state.submitClicks, 0);
+      } finally {
+        fs.rmSync(projectRoot, { recursive: true, force: true });
+      }
+    });
+  }
 });
 
 test('numeric pager preserves its cursor when repeated cards lack a matching target response', async t => {

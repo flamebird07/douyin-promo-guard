@@ -5133,8 +5133,8 @@ function createRealDrivers(ctx) {
         snap: await page.evaluate(drawerSnapshotInPage),
       };
     };
-    const landingScopeReady = x => !!(x && x.obs && x.obs.pagination && x.obs.pagination.currentPage === nextPage
-      && x.result && x.result.ok === true && x.result.currentPage === nextPage
+    const landingScopeReady = (x, expectedPage = nextPage) => !!(x && x.obs && x.obs.pagination && x.obs.pagination.currentPage === expectedPage
+      && x.result && x.result.ok === true && x.result.currentPage === expectedPage
       && String(x.result.accountId) === String(accountId)
       && x.result.footerSelectedCount === effective.selectedCount
       && x.result.footerRemainingCapacity === effective.remainingCapacity
@@ -5164,6 +5164,14 @@ function createRealDrivers(ctx) {
       let last = null;
       try { last = await readAdvance(); } catch (_) { /* sample failure must not suppress logging or screenshot */ }
       if (advanceReady(last)) return confirmLanding(last);
+      // The picker can reload its first page after a later-page request fails. A
+      // matching fresh page-one response and empty draft permit a new enumeration.
+      if (currentPage > 1 && selectedIds.length === 0 && effective.selectedCount === 0
+        && landingScopeReady(last, 1) && last.obs.pagination.inProductModal === true
+        && last.obs.pagination.modalPresent === true && !last.snap.spinnerCount
+        && transport.numericPageMatches(firstRequestSeq, 1, last.snap.cards.map(card => card.id).sort().join(','))) {
+        throw new Error('numeric-empty-picker-reset-to-first-page');
+      }
       // 2026-11-22：页码已到、仍在转圈或旧卡未换 → 再等一轮（不重点翻页），给列表 HTTP 收尾。
       const pageOk = !!(last && last.obs && last.obs.pagination && last.obs.pagination.currentPage === nextPage
         && last.result && last.result.ok === true && last.result.currentPage === nextPage);
@@ -5662,6 +5670,17 @@ function createRealDrivers(ctx) {
     return {selected:true};
   }
   async function browseProducts(input) {
+    try {
+      return await browsePicker(input);
+    } catch (error) {
+      if (error.message !== 'numeric-empty-picker-reset-to-first-page'
+        || input.selectedIds?.length || dayState.lastSelected.length) throw error;
+      // Restart once. Keep all attempted and published IDs and recheck page one
+      // before changing the durable cursor. The first enumeration has detached.
+      return browsePicker({ ...input, categories: ['全部'] }, true);
+    }
+  }
+  async function browsePicker(input, verifiedReset = false) {
     assertPreparationDay();
     // Best-effort passive listener registration before any drawer/category/scroll
     // action. Native categories hard-require it inside switchCategory; the numeric
@@ -5673,7 +5692,7 @@ function createRealDrivers(ctx) {
     // older failed run, while an ID already tried in this draft stays excluded.
     if(input.allowAttemptedReuse===true)reusePriorAttempts=true;
     const ordered=input.categories||wf.CATEGORY_TAB_ORDER;
-    if(input.resetCursor===true){
+    if(input.resetCursor===true&&!verifiedReset){
       // 复扫：重置分页游标到首类目第 1 页；保留 seenProductIds，绝不清空 attempted。
       dayState.cursor={
         category:ordered[0], page:1, nativeEof:false,
@@ -5706,8 +5725,19 @@ function createRealDrivers(ctx) {
     let cat=dayState.cursor&&ordered.includes(dayState.cursor.category)?dayState.cursor.category:ordered[0];
     let categoryIndex=Math.max(0,ordered.indexOf(cat));
     let pageNo=1;
+    if(verifiedReset){
+      await settleProductPage({cat, native:false, pageNo:1, selectedIds, baseSelectedCount});
+      // A replacement batch must get past its previous page. In that case
+      // restore the saved cursor through observed steps and keep the forward floor.
+      if(!input.requireNextPage){
+        dayState.cursor={...dayState.cursor, category:cat, page:1, nativeEof:false};
+        dayState.category=cat;
+        dayState.page=1;
+        await persist(dayState);
+      }
+    }
     // resetCursor 时强制 switchCategory：抽屉可能仍停在旧页码，仅改 cursor 不会回到第 1 页。
-    if(input.resetCursor===true||!categoryIsActive(snap,cat)){snap=await switchCategory(cat);pageNo=1;}
+    if((input.resetCursor===true&&!verifiedReset)||!categoryIsActive(snap,cat)){snap=await switchCategory(cat);pageNo=1;}
     if(!isNativeScrollCategory(cat)&&dayState.cursor&&Number.isInteger(dayState.cursor.page)&&dayState.cursor.page>1) {
       // A reopened All picker can retain its last page. Use the observed
       // position only inside the already recorded range; never skip new pages.
@@ -6267,7 +6297,8 @@ function createRealDrivers(ctx) {
     // and then proceed (still zero ACK) to the normal drawer 确定 + full main-table readback. The
     // empty failedIds is derived from this full batch proof, never from the mere absence of a popup.
     async function proveAllSuccessByPanelNavigation(originalAnchor, mode) {
-      const partial=mode==='partial';
+      const disabledBatch=mode==='disabled';
+      const partial=mode==='partial'||disabledBatch;
       const panelIds=[...new Set(ids.map(String))];
       if(panelIds.length!==ids.length) return {ok:false,reason:'batch-result-pending-or-unknown-not-confirmed'};
       const provesTarget=(s,pid)=>!!s&&s.ok===true&&exactTwo(s)&&consistentSelectionState(s)&&s.totalCount===30
@@ -6290,6 +6321,8 @@ function createRealDrivers(ctx) {
         &&s.rows.filter(r=>r.checked===true).length===s.selectedCount
         &&s.rows.filter(r=>r.checked===true).every(r=>Array.isArray(r.ids)&&r.ids.length===1&&matchTargets(r.ids.map(String)));
       const proves=(s,pid)=>{
+        if(disabledBatch) return provesTarget(s,pid)
+          || (pid!==originalAnchor && provesZero(s,pid) && s.rows.every(row=>row.labelDisabled===true));
         if(!partial) return provesTarget(s,pid);
         if(provesTarget(s,pid)||provesZero(s,pid)||provesGrayZero(s,pid)) return true;
         return provesByFooter(s,pid);
@@ -6451,8 +6484,6 @@ function createRealDrivers(ctx) {
       // Each candidate re-proves consistency / panel set / active and stops with ZERO further action
       // on any drift/duplicate/foreign/partial/footer anomaly; a fully-disabled candidate is skipped
       // without ever clicking a disabled checkbox; if none is usable we stop bounded.
-      const panelIds=[...new Set(snap.panelProductIds.map(String))];
-      const initialActive=batchAnchorId;
       const usableFor=(s,pid)=>s&&s.ok===true&&Array.isArray(s.activeProductIds)&&s.activeProductIds.length===1&&String(s.activeProductIds[0])===pid&&exactTwo(s)&&s.headerLabelDisabled===false&&Array.isArray(s.rows)&&s.rows.length>=1&&s.rows.length<=2&&s.rows.every(r=>r.ids.length===1&&r.checked===false)&&s.rows.some(r=>r.labelDisabled===false)&&s.selectedCount===0&&s.totalCount===30;
       let found=false;
       // The initial panel is not re-clicked, but it still has to be judged: a fully
@@ -6463,17 +6494,9 @@ function createRealDrivers(ctx) {
       // 穷举本批面板后仍无可用账号 → 整批换下一批（不必等 hover「已存在计划」文案；
       // 也绝不是「联盟合伙人自动投」默认归因）。
       const unbindableExhausted=new Set();
-      const initialFullyDisabled=settledChecked(snap)===false&&Array.isArray(snap.rows)&&snap.rows.length>=1&&snap.rows.every(r=>r.labelDisabled===true);
-      if(initialFullyDisabled){
-        unbindableExhausted.add(String(initialActive));
-        const dup=await proveDisabledActivePanelDuplicate(String(initialActive));
-        if(dup.proven===true) provenDuplicates.set(String(initialActive),dup.text);
-      }
-      // 2026-11-22：必须穷举本批 selected 的全部 ids，不能只扫 snap.panelProductIds。
-      // 实机 panelProductIds 曾短于 30，只判了 7 个就停，整批 unbindable 轮转永不触发。
-      // 初值 active 也要走同一套判定（不再 continue 跳过），否则 initialFullyDisabled
-      // 为 false 时该 id 永不进 unbindableExhausted，整批轮转条件永远不成立。
-      const walkIds=ids.map(String);
+      // Start with the actual active product. It can be in the middle of the
+      // selection. Once navigation starts, every remaining product needs a click.
+      const walkIds=[batchAnchorId, ...ids.filter(id=>id!==batchAnchorId)];
       for(const pid of walkIds){
         if(pid!==String(batchAnchorId)){
           let clk=null;
@@ -6631,7 +6654,7 @@ function createRealDrivers(ctx) {
       const rz=resolveDiscoveredTargets(snap);
       if(!rz.ok)return {ok:false,reason:rz.reason};
     }
-    const confirmDrawerAndReadBack=async (failedIds,knownFailures)=>{
+    const confirmDrawerAndReadBack=async (failedIds,knownFailures,batchApplied=ids.length>1)=>{
       // STEP 5: commit the drawer DRAFT with 确定 (identity re-verified in the callback), then
       // accept a partial-submit warning ONLY when the recorded outcome proved exact failed ids
       // (settled result modal, or an explicit 0 read from every panel in the partial-close path).
@@ -6653,7 +6676,7 @@ function createRealDrivers(ctx) {
       const rowsWithEvidence=final.map(row=>settledZeroIds.has(String(row.productId))
         && !(Number.isInteger(row.manualAccounts)&&row.manualAccounts>=1)
         ? {...row,panelZeroConfirmed:true} : row);
-      return {ok:true,accountIds:resolvedTargets.slice(),productCount:final.length,rows:rowsWithEvidence,partial:knownFailures,batchApplied:ids.length>1,failedIds};
+      return {ok:true,accountIds:resolvedTargets.slice(),productCount:final.length,rows:rowsWithEvidence,partial:knownFailures,batchApplied,failedIds};
     };
     if(ids.length===1){
       const overlay=await page.evaluate(bindingOverlaySnapshotInPage);
@@ -6668,7 +6691,17 @@ function createRealDrivers(ctx) {
     // 2个抖音号). Click the button once, then a bounded FRESH wait that the modal is present
     // with the expected product/account counts while the drawer identity stays settled, then
     // click the MODAL 确定 once. Account drift / unknown modal => zero modal submit.
-    await page.evaluate(applyBatchAccountsInPage, targetPayload());
+    try {
+      await page.evaluate(applyBatchAccountsInPage, targetPayload());
+    } catch (error) {
+      if (!/\bbatch-apply-button-disabled\b/.test(error.message)) throw error;
+      // No batch action took place. Keep individually confirmed bindings and
+      // send only products with entirely disabled, unchecked accounts to repair.
+      const probe=await proveAllSuccessByPanelNavigation(batchAnchorId,'disabled');
+      if(!probe.ok) return probe;
+      for(const id of probe.zeroIds) settledZeroIds.add(id);
+      return confirmDrawerAndReadBack(probe.zeroIds,probe.zeroIds.length>0,false);
+    }
     const expectedProducts=ids.length-1;
     let modal;
     try {

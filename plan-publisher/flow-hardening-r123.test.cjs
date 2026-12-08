@@ -658,7 +658,7 @@ function tooltipFixture(ids) {
 }
 function tooltipPage(ids, opt = {}) {
   const fx = tooltipFixture(ids);
-  let active = ids[0];
+  let active = opt.initialActive || ids[0];
   const accountsFor = id => (opt.twoRow === id ? [A1, A2] : [A1]);
   const page = {
     url: () => 'https://qianchuan.jinritemai.com/uni-creation/overall-product-multi?aavid=' + wf.BUSINESS.accountId,
@@ -701,6 +701,14 @@ test('R125 hover tooltip on every account row of all 30 panels proves a real who
   assert.ok(res.rows.every(r => r.alreadyPlanned === true), 'each product carries its own hover proof');
   assert.ok(res.rows[4].text.includes(wf.ALREADY_PLANNED_MARK));
   assert.equal(res.bindingEvidence.proven, true);
+});
+test('a binding drawer opened on the middle product checks the complete batch', async () => {
+  const ids = IDS30.slice(0, 3);
+  const res = await tooltipDriver(ids, { initialActive: ids[1] }).bindAccountsToAll({
+    productIds: ids, catalogExhaustedPartial: true,
+  });
+  assert.equal(res.duplicateProven, true, res.reason);
+  assert.deepEqual(res.failedIds, ids);
 });
 test('R125 unknown hover / residual tooltip never forge alreadyPlanned; full-gray still batch-rotates; usable voids exhaust', async () => {
   // 2026-11-22 用户纠正：乘方可选不可绑 —— hover 文案不是整批轮转前提；穷举置灰即可换批。
@@ -1064,10 +1072,11 @@ function r128Page(mode, shape, ids = R128_IDS) {
   });
   // A "previous" panel stays fully proven; only the panel the batch navigated TO is broken.
   const failing = () => {
+    if (shape === 'bound') return proven(active);
     if (shape === 'missing') return null;
-    if (shape === 'zero' || shape === 'zero-hidden-after-commit') return {
+    if (shape === 'gray' || shape === 'zero' || shape === 'zero-hidden-after-commit') return {
       ok: true, spinnerCount: 0, headerLabelDisabled: false,
-      rows: [{ ids: [A1], checked: false, labelDisabled: false }],
+      rows: [{ ids: [A1], checked: false, labelDisabled: shape === 'gray' }],
       panelProductIds: ids.slice(), activeProductIds: [active], selectedCount: 0, totalCount: 30,
     };
     // unknown row state + a footer that disagrees with the known checked count
@@ -1080,10 +1089,10 @@ function r128Page(mode, shape, ids = R128_IDS) {
   const page = {
     url: () => 'https://qianchuan.jinritemai.com/uni-creation/overall-product-multi?aavid=' + wf.BUSINESS.accountId,
     evaluate: async (fn, arg) => {
-      if (fn === rp.readMainTableInPage) return { ok: true, rows: (shape === 'zero' || shape === 'zero-hidden-after-commit') && calls.commit
+      if (fn === rp.readMainTableInPage) return { ok: true, rows: (shape === 'bound' || shape === 'gray' || shape === 'zero' || shape === 'zero-hidden-after-commit') && calls.commit
         ? rows.map(r => r.productId === R128_FAIL && shape === 'zero-hidden-after-commit'
           ? { ...r, manualAccounts: null, manualEvidence: false, manualCountKnown: false }
-          : { ...r, manualAccounts: r.productId === R128_FAIL ? 0 : 1 }) : rows };
+          : { ...r, manualAccounts: r.productId === R128_FAIL && shape !== 'bound' ? 0 : 1 }) : rows };
       if (fn === rp.bindingDrawerSnapshotInPage) {
         if (shape === 'zero-hidden-after-commit' && calls.commit) return { ok: false, count: 0 };
         return active === R128_FAIL ? failing() : proven(active);
@@ -1092,7 +1101,10 @@ function r128Page(mode, shape, ids = R128_IDS) {
       if (fn === rp.accountDrawerCancelConfirmInPage) return { present: false, count: 0 };
       if (fn === rp.selectBindingDrawerPanelInPage) { active = String(arg); return { clicked: true, id: String(arg) }; }
       if (fn === rp.selectAllAccountsInPage) { calls.header++; return { clicked: true }; }
-      if (fn === rp.applyBatchAccountsInPage) { calls.batch++; return { clicked: true }; }
+      if (fn === rp.applyBatchAccountsInPage) {
+        if (mode === 'disabled') throw new Error('batch-apply-button-disabled');
+        calls.batch++; return { clicked: true };
+      }
       if (fn === rp.batchAddAllModalSnapshotInPage) return { modalCount: 1, productCount: ids.length - 1, accountCount: 1, drawerSettled: true };
       if (fn === rp.confirmBatchAddAllModalInPage) return { clicked: true };
       if (fn === rp.batchResultSnapshotInPage) return mode === 'partial'
@@ -1439,5 +1451,18 @@ test('patrol counts the default shop receipt with an omitted configured account'
     assert.equal(rp.readDaySuccessForShop({ shop: '另一间店' }, date, { stateRoot: dir }), 0);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a disabled batch button preserves proven bindings and replaces only fully disabled products', async () => {
+  for (const shape of ['bound', 'gray', 'zero']) {
+    const ids = R128_IDS.slice(0, 3);
+    const fixture = r128Page('disabled', shape, ids);
+    const result = await fixture.driver().bindAccountsToAll({ productIds: ids, catalogExhaustedPartial: true });
+    assert.equal(result.ok, shape !== 'zero', result.reason);
+    assert.equal(fixture.calls.batch, 0);
+    assert.equal(fixture.calls.commit, shape !== 'zero' ? 1 : 0);
+    if (shape === 'gray') assert.deepEqual(result.failedIds, [R128_FAIL]);
+    if (result.ok) assert.equal(result.batchApplied, false);
   }
 });

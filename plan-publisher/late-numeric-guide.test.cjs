@@ -127,6 +127,17 @@ function lateGuidePagerHost(cfg = {}) {
         });
       }
       leafClickCalls++; if (!cfg.stallAfterClick && !cfg.landOnFinalRead) page = page + 1;
+      if (cfg.resetToFirst && leafClickCalls === 1 && page === 3) {
+        page = 1;
+        const request = { method: () => 'GET', url: () => rp.CATALOG_ORIGIN + rp.CATALOG_PATH + '?aavid=' + acct + '&tab=1&page=1' };
+        events.emit('request', request);
+        events.emit('response', {
+          request: () => request, status: () => 200, json: async () => ({
+            status_code: 0, data: { pagination: { page: 1 }, productListInfos:
+              (cfg.wrongResetBody ? page2Ids : page1Ids).map(id => ({ productInfo: { id } })) },
+          }),
+        });
+      }
       return { paged: true, mode: 'click', index: arg.index, kind: 'number' };
     }
     if (fn === rp.readMainTableInPage) return closed ? { ok: true, rows: [] } : { ok: false, reason: 'table-not-submitted' };
@@ -551,4 +562,33 @@ test('an interrupted next-page transition does not schedule a rest day', async (
   const host = lateGuidePagerHost({ stallAfterClick: true, timeoutMs: 30, onCatalogEnd: page => pages.push(page) });
   await assert.rejects(host.run());
   assert.deepEqual(pages, []);
+});
+
+test('a verified reset during empty cursor restoration starts a fresh enumeration at page one', async t => {
+  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'numeric-picker-reset-'));
+  t.after(() => fs.rmSync(projectRoot, { recursive: true, force: true }));
+  const config = { openPage: 2, cursorPage: 3, page3Ids: [], resetToFirst: true, timeoutMs: 5, projectRoot };
+  const recovered = lateGuidePagerHost(config);
+  assert.equal((await recovered.run()).ok, true);
+  assert.equal(recovered.state().cursorPage, 2);
+  assert.equal(recovered.state().selectCalls, 30);
+  assert.equal(recovered.state().submitClicks, 1);
+  const mismatch = lateGuidePagerHost({ ...config, wrongResetBody: true });
+  await assert.rejects(mismatch.run(), /numeric-leaf-page-advance-timeout/);
+  assert.equal(mismatch.state().selectCalls, 0);
+  assert.equal(mismatch.state().submitClicks, 0);
+});
+
+test('a reset while replacing a batch still requires a page beyond the saved cursor', async () => {
+  const thirdPageIds = Array.from({ length: 30 }, (_, i) => '384581162524855' + String(3000 + i));
+  const host = lateGuidePagerHost({
+    openPage: 2, cursorPage: 2, page3Ids: thirdPageIds, resetToFirst: true, timeoutMs: 5,
+  });
+  const result = await host.driver.browseProducts({
+    selectedIds: [], needed: 30, categories: ['全部'], requireNextPage: true, onProgress: async () => {},
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.selectedIds, thirdPageIds);
+  assert.equal(host.state().leafClickCalls, 3);
+  assert.equal(host.state().cursorPage, 3);
 });

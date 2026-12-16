@@ -112,6 +112,79 @@ const FIX3_AUTH_HINTS = Object.freeze({
   open: '登录已失效（auth 未结案，不要求重新登录旁路）',
 });
 
+// 只认选中托管视图内的独立分页控件，不用整页“共 N 条”或无行推导空态。
+function minjieManagedTotalInPage(expected) {
+  const visible = el => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+  };
+  const find = selector => [...document.querySelectorAll(selector)].filter(visible);
+  const tabs = find('.aurora-qc-radio-group .aurora-qc-radio-button-label, [role="tab"]')
+    .filter(el => el.textContent.trim().startsWith('全店托管'));
+  if (tabs.length !== 1) return null;
+  const radio = tabs[0].closest('.aurora-qc-radio-button-wrapper');
+  if (radio ? !radio.querySelector('input[type="radio"]')?.checked :
+      tabs[0].getAttribute('aria-selected') !== 'true') return null;
+  if (find('.aurora-qc-table').length !== 1 ||
+      find('[aria-busy="true"], .aurora-qc-spin-spinning, [role="dialog"], [aria-modal="true"]').length) return null;
+  const rows = find('.aurora-qc-table-tbody tr, .aurora-qc-table-row')
+    .filter(el => !el.classList.contains('aurora-qc-table-measure-row') &&
+      !el.classList.contains('aurora-qc-table-placeholder') &&
+      el.getAttribute('data-row-key') !== '__qc_table_summary_row__');
+  if (rows.length !== expected.length || rows.some((el, i) => {
+    const switches = el.querySelectorAll('.aurora-qc-switch');
+    return el.getAttribute('data-row-key') !== expected[i].id || switches.length !== 1 ||
+      switches[0].getAttribute('aria-checked') !== String(expected[i].checked);
+  })) return null;
+  const totals = find('.aurora-qc-pagination-total-text');
+  if (totals.length !== 1) return null;
+  const match = /^共\s*(0|[1-9]\d*)\s*条(?:记录|计划)$/.exec(totals[0].textContent.trim());
+  return match ? Number(match[1]) : null;
+}
+
+async function rereadMinjieManaged({ page, controller, shopCfg, identity, tab, cancelToken }) {
+  const url = page.url();
+  const account = identity.pageAccountId;
+  if (!/^\d{8,20}$/.test(account) || (shopCfg.accountId && String(shopCfg.accountId) !== account)) return null;
+  let changed = false;
+  const invalidate = () => { changed = true; };
+  const valid = () => !cancelToken?.cancelled && !changed && page.url() === url;
+  let previous;
+  page.on('framenavigated', invalidate);
+  try {
+    for (let n = 0; n < 6 && valid(); n++) {
+      await page.waitForTimeout(500);
+      if (!valid()) break;
+      const current = await controller.verifyIdentity({ page, shopCfg });
+      guard.checkControllerIdentity(current, shopCfg);
+      if (!valid() || current.pageAccountId !== account) break;
+      const fresh = await controller.readView({ page, tab });
+      const rows = fresh?.rows?.rows;
+      const pag = fresh?.pagination;
+      if (!valid() || fresh?.tab !== tab || fresh.error || fresh.rows?.error || !Array.isArray(rows) ||
+          !pag || ![1, '1'].includes(pag.activePage) || pag.hasNext === true) break;
+      if (!previous && !rows.length && pag.total == null && fresh.rows.total == null) continue;
+      if (pag.hasNext !== false || pag.total !== rows.length ||
+          (fresh.rows.total != null && fresh.rows.total !== pag.total) ||
+          rows.some(row => !/^\d{12,20}$/.test(row?.id) || typeof row.switchChecked !== 'boolean') ||
+          await page.evaluate(minjieManagedTotalInPage, rows.map(row => ({
+            id: row.id, checked: row.switchChecked,
+          }))) !== pag.total || !valid()) break;
+      const key = JSON.stringify(rows.map(row => [row.id, row.switchChecked]));
+      if (previous) {
+        if (previous !== key) break;
+        const final = await controller.verifyIdentity({ page, shopCfg });
+        guard.checkControllerIdentity(final, shopCfg);
+        return valid() && final.pageAccountId === account ? fresh : null;
+      }
+      previous = key;
+    }
+    return null;
+  } finally {
+    page.off('framenavigated', invalidate);
+  }
+}
+
 class Monitor {
   /**
    * @param cfgResult loadConfig() 返回值
@@ -2551,6 +2624,10 @@ class Monitor {
     // 组合文本中的历史短语不会再次点亮；重读是全新 session 的零点击只读，安全。
     if (CHENGFANG_FIRST_PAGE_HASNEXT_NULL_RE.test(reason)) return true;
     if (reason === CHENGFANG_READONLY_SCOPE_UNCONFIRMED_REASON) return true;
+    // A fresh read may retry once after strict closure. Never dismiss an
+    // unrecognized overlay or accept the obstructed inventory.
+    if (err.blocked === 'inventory' &&
+        reason === '浮窗阻断（乘方管理页-子标签等待）：unknown-overlay:1，停止自动操作') return true;
     return /末页已读行数\s*\d+\s*与\s*total\s*\d+\s*不一致|分页 total 不一致|导航"乘方"未到达管理页|乘方页未找到.*子标签|刷新后未能恢复商品计划视图|回读前刷新乘方管理页失败|乘方「[^」]+」刷新失败/.test(reason);
   }
 
@@ -3446,7 +3523,16 @@ class Monitor {
         while (true) {
           pageNo += 1;
           markStep(`read:${tab}:p${pageNo}`);
-          const v = await controller.readView({ page, tab });
+          let v = await controller.readView({ page, tab });
+          if (shopCfg?.id === '敏姐女装定制' && shopCfg.name === shopCfg.id && tab === '全店托管' &&
+              pageNo === 1 && identityOk && tabRefreshOk && v?.tab === tab && !v.error && !v.rows?.error &&
+              Array.isArray(v.rows?.rows) && v.rows.rows.length === 0 && v.rows.total == null &&
+              v.pagination && v.pagination.total == null && v.pagination.hasNext !== true &&
+              [1, '1'].includes(v.pagination.activePage)) {
+            const fresh = await rereadMinjieManaged({ page, controller, shopCfg, identity, tab,
+              cancelToken: _meta?.cancelToken });
+            if (fresh) v = fresh;
+          }
           if (!v || (v.rows && v.rows.error) || v.error) {
             return { state: 'unknown', error: { status: 'blocked', reason: `乘方「${tab}」第 ${pageNo} 页读取失败`, blocked: 'inventory' } };
           }

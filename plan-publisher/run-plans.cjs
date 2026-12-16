@@ -3779,7 +3779,8 @@ function readManagementRowsInPage(planName) {
   const acctIds=new Set();
   for(const root of navRoots) for(const m of txt(root).matchAll(/ID\s*[:：]\s*(\d{8,20})/g)) acctIds.add(m[1]);
   const accountId=acctIds.size===1?[...acctIds][0]:null;
-  const expectedName=String(planName);
+  const scan=planName?.scan === true;
+  const expectedName=String(scan ? planName.name : planName);
   // (2) The plan name is a dedicated semantic node, NOT the whole cell text: the
   //     real name td concatenates the id / product-count / labels AROUND the name,
   //     so td full text never equals the plan name. Match the semantic
@@ -3789,19 +3790,60 @@ function readManagementRowsInPage(planName) {
   //     single name inside ONE td -- still one row, never two plans. Keep the legacy
   //     shape where the whole cell text is the pure name. The summary row is ignored.
   const nameSel='[class*="aurora-qc-promotion-product-adinfo-name-text"]';
-  const rows=[...document.querySelectorAll('tr[data-row-key]')].filter(visible)
-    .filter(row=>String(row.getAttribute('data-row-key')||'')!=='__qc_table_summary_row__')
-    .map(row=>{
+  const visibleRows=[...document.querySelectorAll('tr[data-row-key]')].filter(visible)
+    .filter(row=>String(row.getAttribute('data-row-key')||'')!=='__qc_table_summary_row__');
+  const rows=visibleRows.map(row=>{
       const cells=[...row.querySelectorAll('td,[role="cell"]')].filter(visible);
       let nameEl=null;
       for(const cell of cells){
         const hit=[...cell.querySelectorAll(nameSel)].filter(e=>visible(e)&&txt(e)===expectedName);
         if(hit.length){nameEl=hit[hit.length-1];break;}
-        if(txt(cell)===expectedName){nameEl=cell;break;}
+        if(!scan && txt(cell)===expectedName){nameEl=cell;break;}
+      }
+      if (scan) {
+        const names = new Set(cells.flatMap(cell => [...cell.querySelectorAll(nameSel)].filter(visible).map(txt)));
+        if (names.size !== 1 || ![...names][0]) throw new Error('scan-name-unreadable');
       }
       return {row,nameEl};
     }).filter(x=>x.nameEl);
-  return {accountId, rowCount:rows.length, rows:rows.map(({row,nameEl})=>{
+  // Same DOM turn as the exact-name read. Never export control values or free text.
+  function controls() {
+    const out = {};
+    try {
+      const all = sel => [...document.querySelectorAll(sel)].filter(visible);
+      const one = list => list.length === 1 ? list[0] : null;
+      const active = all('[role="tab"][aria-selected="true"], .ovui-tabs__tab--active, .aurora-qc-radio-button-label')
+        .filter(el => {
+          const wrap = el.closest('.aurora-qc-radio-button-wrapper');
+          return (!wrap && !el.matches('.aurora-qc-radio-button-label')) || wrap?.querySelector('input[type="radio"]')?.checked || /-checked\b/.test(wrap?.className);
+        }).map(el => txt(el).match(/^(商品自选|全店托管)/)?.[1]).filter(Boolean);
+      out.activeTab = one([...new Set(active)]);
+      const inputs = all('input');
+      const label = el => [el.placeholder, el.getAttribute('aria-label')].join(' ');
+      const date = el => el?.value?.trim().match(/^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?$/)
+        ?.slice(1).map(x => x.padStart(2, '0')).join('-');
+      const range = one(all('.aurora-qc-picker-range, .ant-picker-range, [class*="range-picker"]'));
+      const pair = range ? [...range.querySelectorAll('input')].filter(visible) : [];
+      out.start = date(pair.length === 2 ? pair[0] : one(inputs.filter(el => /开始日期|起始日期|开始时间/.test(label(el)))));
+      out.end = date(pair.length === 2 ? pair[1] : one(inputs.filter(el => /结束日期|截止日期|结束时间/.test(label(el)))));
+      const search = one(inputs.filter(el => /计划名称|计划ID|搜索计划|搜索商品|商品名称|商品ID/i.test(label(el))));
+      if (typeof search?.value === 'string') out.searchActive = !!search.value.trim();
+      const status = one(all('[aria-label="计划状态"], [aria-label="投放状态"], [data-field="status"], .aurora-qc-select, .ant-select')
+        .filter(el => /状态/.test(el.getAttribute('aria-label') || '') || el.getAttribute('data-field') === 'status'
+          || /^(计划|投放)?状态/.test(txt(el.parentElement))));
+      if (status) {
+        const selected = status.querySelector('.aurora-qc-select-selection-item, .ant-select-selection-item, [aria-selected="true"]');
+        const value = (selected ? txt(selected) : status.value || txt(status)).replace(/^(计划|投放)?状态[：: ]*/, '');
+        if (/^全部(状态)?$/.test(value)) out.statusActive = false;
+        else if ((selected && value) || /^(投放中|已暂停|已结束|审核中|未投放)$/.test(value)) out.statusActive = true;
+      }
+      const filters = one(all('[aria-label="筛选条件"], [data-testid="applied-filters"]'));
+      if (filters?.querySelector('.aurora-qc-tag, .ant-tag, [data-filter-active="true"]')) out.filterTagsPresent = true;
+      else if (filters?.getAttribute('data-count') === '0') out.filterTagsPresent = false;
+    } catch (_) { /* missing observations stay unknown */ }
+    return out;
+  }
+  return {accountId, ...(scan ? { controls: controls(), ids: visibleRows.map(r => r.getAttribute('data-row-key')) } : {}), rowCount:rows.length, rows:rows.map(({row,nameEl})=>{
     const text=txt(row); const key=row.getAttribute('data-row-key');
     const id=/^\d{12,20}$/.test(String(key||''))?String(key):null;
     // (3) Product count is a BARE number next to the 商品 label inside the name cell
@@ -3891,7 +3933,14 @@ function finalDialogSnapshotInPage() {
 // click it once. Any drift, non-unique modal, missing/duplicated/foreign section, or
 // missing/multi/disabled button throws and performs zero clicks. No generalized
 // unknown-text acceptance, no full-root innerText fallback.
+const { roiPeriodInPage } = require('./roi-period.cjs');
 function clickFinalConfirmInPage(expectedText) {
+  if (typeof expectedText === 'object') {
+    const checked = [...document.querySelectorAll('[aria-label="净成交金额口径"] input[type=radio]:checked')];
+    const label = checked.length === 1 && checked[0].closest('label.aurora-qc-radio-button-wrapper-checked');
+    if (!label || !label.getClientRects().length || !/^24小时净成交金额(?:结算金额提升)?$/.test(label.innerText.replace(/\s+/g,''))) throw new Error('roi-period-24h-final-drift');
+    expectedText = expectedText.text;
+  }
   const visible=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&getComputedStyle(e).visibility!=='hidden';};
   const norm=s=>String(s||'').replace(/\s+/g,'');
   const txt=e=>(e.innerText||e.textContent||'').replace(/\s+/g,' ').trim();
@@ -4525,7 +4574,13 @@ function createRealDrivers(ctx) {
   const settledZeroIds = new Set();
   const { managerPage, context, dayState, persist, publishedIds, attemptedSet, hints, accountId, opened, projectRoot, planNumber, runId } = ctx;
   const autoPullExcluded = new Set((dayState.autoPullExcluded || []).map(String));
+  // Cooperative exit only during draft work. Never race a submission or
+  // force-unlock a writer while the browser is still running.
+  const monotonicNow = ctx.monotonicNow || (() => performance.now());
+  const preparationDeadline = monotonicNow() + 30 * 60 * 1000;
   const assertPreparationDay = () => {
+    if (typeof ctx.assertPreparationDay === 'function' && monotonicNow() >= preparationDeadline)
+      throw new Error('scheduled-preparation-time-limit');
     if (typeof ctx.assertPreparationDay === 'function') ctx.assertPreparationDay();
   };
   const retryEligibleIds = Array.isArray(ctx.retryEligibleIds) ? new Set(ctx.retryEligibleIds.map(String)) : null;
@@ -4866,6 +4921,7 @@ function createRealDrivers(ctx) {
     }
   }
   async function changePage(context) {
+    assertPreparationDay();
     const beforeObs=await observe(); const before=await drawer();
     if(beforeObs.pagination.currentPage==null||!beforeObs.pagination.inProductModal||beforeObs.pagination.modalPresent!==true)throw new Error('pagination-observation-incomplete');
     const command={observation:beforeObs.observation,kind:'next'};
@@ -6498,6 +6554,7 @@ function createRealDrivers(ctx) {
       // selection. Once navigation starts, every remaining product needs a click.
       const walkIds=[batchAnchorId, ...ids.filter(id=>id!==batchAnchorId)];
       for(const pid of walkIds){
+        assertPreparationDay();
         if(pid!==String(batchAnchorId)){
           let clk=null;
           try { clk=await page.evaluate(selectBindingDrawerPanelInPage,pid); } catch(_) { return {ok:false,reason:'account-anchor-panel-navigation-rejected'}; }
@@ -7181,6 +7238,7 @@ function createRealDrivers(ctx) {
       catalogExhaustedPartial:result.catalogExhaustedPartial===true,lastPageReached:result.lastPageReached===true,bindFailedIds:(failedIds||[]).map(String),backfillCount:Number.isInteger(backfillCount)?backfillCount:null};
   }
   async function configurePlan({businessDate}) {
+    assertPreparationDay();
     const initial=await observe();if(!initial.creation||initial.creation.accountId!==accountId||!initial.creation.mainTableUnique)return {ok:false,reason:'creation-settings-observation-incomplete'};
     await guidancePhase();
     await sweepOverlays(page, 2).catch(() => {});
@@ -7208,6 +7266,14 @@ function createRealDrivers(ctx) {
       if(error.message==='commission-or-direct-pay-state-unknown')return {ok:false,reason:error.message};
       if(error.message==='plan-settings-fields-timeout')return {ok:false,reason:'roi-budget-fields-not-unique'};
       throw error;
+    }
+    const period = await page.evaluate(roiPeriodInPage, { select:true, observation:toggles.observation, index:settingsFields(toggles,'roi')[0].index });
+    if (period !== '24h' && period !== 'clicked') return {ok:false,reason:'roi-period-24h-'+period};
+    if (period === 'clicked') {
+      try {
+        await until(()=>page.evaluate(roiPeriodInPage), value=>value==='24h',settingsReadbackSettleMs,'roi-period-24h');
+        toggles=await until(readSettings,o=>settingsFields(o,'roi').length===1 && settingsFields(o,'budget').length===1,settingsReadbackSettleMs,'plan-settings-fields');
+      } catch(error) { return {ok:false,reason:error.message}; }
     }
     const roi=settingsFields(toggles,'roi');
     if(!guard.samePositiveDecimalValue(roi[0].value,targetRoi))await page.evaluate(guard.actionApply,{observation:toggles.observation,index:roi[0].index,op:'fill',value:String(targetRoi),kind:'roi'});
@@ -7252,6 +7318,7 @@ function createRealDrivers(ctx) {
         return {ok:false,reason:'creation-dialog-still-visible'};
       }
     }
+    if (await page.evaluate(roiPeriodInPage) !== '24h') return {ok:false,reason:'roi-period-24h-drift'};
     return {ok:true,planName};
   }
   async function readFinalDialog() { return page.evaluate(finalDialogSnapshotInPage); }
@@ -7268,7 +7335,7 @@ function createRealDrivers(ctx) {
   // from the CURRENT DOM and refuses (throws) on any drift or any visible dialog. The caller
   // passes the already-fresh observation token; we never fabricate it and never bare-click.
   // The real publishApply shape ({clicked:true,published:'unverified'}) is returned verbatim.
-  async function clickNativePublishPlan(cmd) { return page.evaluate(guard.publishApply, cmd); }
+  async function clickNativePublishPlan(cmd) { return page.evaluate(guard.publishApply, {...cmd,require24h:true}); }
   // (3) bounded post-click read of BOTH the known final dialog and the full modal landscape.
   // A known unique final resolves immediately with its own snapshot; ANY other visible blocking
   // modal resolves immediately as an unknown-visible dialog so the resume helper refuses rather
@@ -7562,7 +7629,15 @@ function createRealDrivers(ctx) {
     if(obs.creation.commissionChecked!==true) await page.evaluate(ensureCommissionInPage);
     const fresh=await observe();
     return {header:{originOk:/^https:\/\/qianchuan\.jinritemai\.com$/.test(new URL(fresh.url).origin),accountId:fresh.creation.accountId,commissionOptionPresent:fresh.creation.commissionChecked===true},guidance:{handled:guidance.handled,flagsSaved:guidance.flagsSaved===true}};
-  },browseProducts,bindAccountsToAll,readMainTable,awaitMainTableStable,repairDraft,configurePlan,readFinalDialog,readModalLandscape,clickNativePublishPlan,awaitFinalDialog,readManagementRow,readManagementAbsence,readCurrentShopEnableState,readExistingPlanIds,saveCookies,commitPicker,observe,clickFinalConfirm:async({expectedText})=>page.evaluate(clickFinalConfirmInPage,expectedText),evaluate:(fn,arg)=>page.evaluate(fn,arg),get page(){return page;},get managerPage(){return managerPage;},get resolvedBoundAccounts(){return resolvedTargets?resolvedTargets.slice():null;},get guidancePrivateDir(){return ctx.guidancePrivateDir||null;}};
+  },browseProducts,bindAccountsToAll,readMainTable,awaitMainTableStable,repairDraft,configurePlan,readFinalDialog,readModalLandscape,clickNativePublishPlan,awaitFinalDialog,readManagementRow,readManagementAbsence,readCurrentShopEnableState,readExistingPlanIds,saveCookies,commitPicker,
+    observe:async()=>{
+      const obs=await observe();
+      if(obs.creation) obs.creation.roiPeriod=await page.evaluate(roiPeriodInPage);
+      return obs;
+    },
+    clickFinalConfirm:async({expectedText})=>page.evaluate(clickFinalConfirmInPage,{text:expectedText}),
+    evaluate:(fn,arg)=>page.evaluate(fn,fn===guard.publishApply?{...arg,require24h:true}:arg),
+    get page(){return page;},get managerPage(){return managerPage;},get resolvedBoundAccounts(){return resolvedTargets?resolvedTargets.slice():null;},get guidancePrivateDir(){return ctx.guidancePrivateDir||null;}};
 }
 
 function shanghaiPlanName(date, planNumber, nowMs) {
@@ -9010,6 +9085,14 @@ async function runScheduledPlan(businessInput, opts) {
     log('info', 'scheduled-guidance-restore ' + (guidanceRestore.registered === true) + ' ' + (guidanceRestore.reason || ''));
     const history = wf.loadPublishedStore(PUBLISHED_FILE, paths.seedFile, business.accountId);
     const publishedIds = new Set(history.publishedIds.map(String));
+    for (const record of Object.values(attempts.consumed)) {
+      if (record.status === 'expired-unresolved') {
+        const prior = record.quarantine.active.frozen;
+        if (prior.accountId !== business.accountId || prior.businessDate >= businessDate ||
+            wf.manifestHash(prior) !== prior.manifestHash) throw new Error('prior-quarantine-scope-drift');
+        for (const id of prior.productIds) publishedIds.add(String(id));
+      }
+    }
     // 账本推导"本业务日的下一份"：调度器计数只是参考，耐久账本才是唯一权威。
     const consumedToday = Object.values(attempts.consumed || {}).filter(r => r && r.businessDate === businessDate && r.status === 'success');
     // S17：已证明手动原生 UI 发布事实同样占本日份数（防已真实发布的一份被当未发布重发）。
@@ -10060,6 +10143,16 @@ function nextPlanNumberForDay(state, attempts, businessDate, accountId, publishe
     .filter(r => r && String(r.businessDate) === String(businessDate) && r.status === 'success');
   const consumedNums = new Set(consumed.map(r => Number(r.planNumber)));
   const manual = manualUiSuccessPlanNumbers(state, businessDate, accountId, publishedPlans);
+  for (const plan of state?.plans || []) {
+    if (plan.source !== 'platform-inventory') continue;
+    const first = state.firstPublishedPlan;
+    if (plan.planNumber !== 1 || plan.businessDate !== businessDate || plan.accountId !== accountId ||
+        plan.status !== 'success' || first?.account_id !== accountId || first.planId !== plan.planId ||
+        !Array.isArray(first.product_ids) || first.product_ids.length !== 30 || new Set(first.product_ids).size !== 30 ||
+        publishedPlans.filter(p => p.date === businessDate && p.planId === plan.planId).length !== 1 ||
+        consumedNums.has(1)) throw new Error('platform-inventory-first-plan-conflict');
+    manual.add(1);
+  }
   const extraManual = [...manual].filter(n => !consumedNums.has(n)).length;
   return consumed.length + extraManual + 1;
 }

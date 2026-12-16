@@ -161,7 +161,7 @@ function pageObserve() {
     let anc = input.parentElement, level = 0;
     const ancestors = [];
     while (anc && level < MAXL) {
-      const edits = Array.from(anc.querySelectorAll('input,textarea')).filter(visible);
+      const edits = Array.from(anc.querySelectorAll('input,textarea')).filter(e => visible(e) && !(e.type === 'radio' && e.closest('[aria-label="净成交金额口径"]')));
       const flat = (text(anc) + ' ' + ownHint).replace(/\s+/g, ' ').trim();
       ancestors.push({ level, tag: anc.tagName, cls: clsOf(anc).slice(0, 80), text: flat.slice(0, 80), editableCount: edits.length });
       if (edits.length === 1 && edits[0] === input) {
@@ -728,7 +728,7 @@ function actionApply(action) {
     let anc = input.parentElement, level = 0;
     const ancestors = [];
     while (anc && level < MAXL) {
-      const edits = Array.from(anc.querySelectorAll('input,textarea')).filter(visible);
+      const edits = Array.from(anc.querySelectorAll('input,textarea')).filter(e => visible(e) && !(e.type === 'radio' && e.closest('[aria-label="净成交金额口径"]')));
       const flat = (text(anc) + ' ' + ownHint).replace(/\s+/g, ' ').trim();
       ancestors.push({ level, tag: anc.tagName, cls: clsOf(anc).slice(0, 80), text: flat.slice(0, 80), editableCount: edits.length });
       if (edits.length === 1 && edits[0] === input) {
@@ -944,7 +944,7 @@ function publishApply(cmd) {
       if (inp.tagName !== 'INPUT' || !['', 'text', 'number', 'tel'].includes(String(inp.getAttribute('type') || '').toLowerCase())) continue;
       let anc = inp.parentElement, level = 0;
       while (anc && level < 12) {
-        const edits = [...anc.querySelectorAll('input,textarea')].filter(visible);
+        const edits = [...anc.querySelectorAll('input,textarea')].filter(e => visible(e) && !(e.type === 'radio' && e.closest('[aria-label="净成交金额口径"]')));
         if (edits.length === 1 && edits[0] === inp) {
           const t = (text(anc) + ' ' + [inp.getAttribute('placeholder') || '', inp.getAttribute('aria-label') || '', inp.getAttribute('title') || ''].join(' ')).replace(/\s+/g, ' ').trim();
           const hasRoi = /roi|投产/i.test(t), hasBudget = /预算/.test(t);
@@ -982,6 +982,12 @@ function publishApply(cmd) {
   };
   const sameDec = (x, y) => { const a = canonPosDec(x), b = canonPosDec(y); return a !== null && b !== null && a === b; };
   if (!sameDec(uniqueLabeledValue('roi'), expectedRoi)) throw new Error('ROI value in DOM does not match the authorized ROI');
+  if (cmd.require24h) {
+    const roots = [...document.querySelectorAll('[aria-label="净成交金额口径"]')].filter(visible);
+    const selected = roots.length === 1 ? [...roots[0].querySelectorAll('input[type=radio]:checked')] : [];
+    const label = selected.length === 1 && selected[0].closest('label.aurora-qc-radio-button-wrapper-checked');
+    if (!label || !visible(label) || !/^24小时净成交金额(?:结算金额提升)?$/.test(text(label).replace(/\s+/g, ''))) throw new Error('roi-period-24h-drift');
+  }
   if (cmd && cmd.budget != null) {
     if (!sameDec(uniqueLabeledValue('budget'), cmd.budget)) throw new Error('Daily budget value in DOM does not match the authorized budget');
   } else if (!sameDec(uniqueLabeledValue('budget'), 300)) throw new Error('Daily budget value in DOM is not 300');
@@ -1229,6 +1235,7 @@ function validatePublishAuthorization(cmd, obs, configuredAccountId, expectedRun
   const domSet = new Set(cr.productIds.map(String));
   if (domSet.size !== expProducts || a.productIds.map(String).some(id => !domSet.has(id))) throw new Error('Authorized product ids differ from the DOM table');
   if (!samePositiveDecimalValue(cr.roi, expRoi) || !samePositiveDecimalValue(cr.budget, expBudget)) throw new Error('DOM ROI/budget values mismatch');
+  if (cr.roiPeriod !== undefined && cr.roiPeriod !== '24h') throw new Error('roi-period-24h-unverified');
   if (cr.commissionChecked !== true) throw new Error('DOM commission checkbox not checked');
   if (cr.planName === 'unknown' || cr.planName !== a.planName) throw new Error('DOM plan name mismatch');
   if (cr.publishButtonCount !== 1 || cr.publishEnabledUnique !== true) throw new Error('Publish button not unique+enabled');
@@ -1287,7 +1294,15 @@ function loadAttemptsStore(file) {
   for (const [conf, rec] of Object.entries(parsed.consumed)) {
     if (!conf || typeof conf !== 'string' || !rec || typeof rec !== 'object' || Array.isArray(rec)
       || !isBoundedDurablePlanNumber(rec.planNumber)
-      || !validStatus.has(rec.status)) {
+      || !(validStatus.has(rec.status) || (rec.status === 'expired-unresolved' &&
+        rec.quarantine?.original?.status === 'unknown' && rec.quarantine.date > rec.businessDate &&
+        rec.quarantine.active?.frozen?.confirmationId === conf &&
+        rec.quarantine.active.frozen.manifestHash === rec.manifestHash &&
+        rec.quarantine.active.frozen.accountId === rec.quarantine.account &&
+        rec.quarantine.active.frozen.businessDate === rec.businessDate &&
+        rec.quarantine.active.frozen.runId === rec.runId &&
+        rec.quarantine.active.frozen.productIds?.length > 0 &&
+        !parsed.finalConsumed?.[conf] && !parsed.reopenConsumed?.[conf]))) {
       throw new Error('Publication attempts store invalid (fail-closed)');
     }
   }
@@ -1403,6 +1418,12 @@ function consumePublicationOnce(file, planNumber, confirmationId, scope) {
   for (const rec of Object.values(store.consumed)) {
     if (!rec || !rec.businessDate || !rec.runId) throw new Error('Legacy publication record has unknown scope; read-only recovery required');
     if (['pending', 'dispatched', 'unknown'].includes(rec.status)) throw new Error('Prior publication outcome is pending/unknown; read-only recovery required');
+    if (rec.status === 'expired-unresolved' && (rec.businessDate >= s.businessDate ||
+        rec.manifestHash === s.manifestHash || rec.runId === s.runId ||
+        String(s.accountId) !== rec.quarantine.account || !Array.isArray(s.productIds) ||
+        s.productIds.some(id => rec.quarantine.active.frozen.productIds.includes(String(id))))) {
+      throw new Error('Quarantined prior publication cannot be replayed');
+    }
     if (rec.businessDate === s.businessDate && rec.planNumber === planNumber) throw new Error('This plan number was already consumed for the business date; replay refused');
   }
   const next = { ...store, consumed: { ...store.consumed, [confirmationId]: {
@@ -1669,7 +1690,7 @@ async function runPublishPlan(cmd, deps) {
     }
     throw error;
   }
-  const scope = { runId: auth.runId, businessDate: auth.businessDate, manifestHash: auth.manifestHash, maxPlansPerDay: configuredPlanCap(deps.contract) };
+  const scope = { accountId: auth.accountId, productIds: auth.productIds, runId: auth.runId, businessDate: auth.businessDate, manifestHash: auth.manifestHash, maxPlansPerDay: configuredPlanCap(deps.contract) };
   if (auth.retryOfConfirmationId) {
     // Retry entitlement is NOT carried by the request: it is proven from the
     // durable explicit platform-failure ledger inside consumePublicationOnce.

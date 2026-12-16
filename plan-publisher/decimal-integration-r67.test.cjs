@@ -32,6 +32,7 @@ function makeFakePage(stateOver) {
   const calls = { fills: [], commissionFix: 0, directPayFix: 0, guidance: 0, nameWrites: [], publishClicks: 0, observes: 0 };
   const page = {
     evaluate: async (fn, arg) => {
+      if (fn === require('./roi-period.cjs').roiPeriodInPage) return '24h';
       if (fn === guard.pageObserve) {
         calls.observes++;
         return {

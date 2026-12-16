@@ -105,7 +105,13 @@ function validateDailyConfig(raw) {
         reasons.push('shops[' + id + '].targetRoi 必须是正数或省略（省略沿用合法默认 15）');
       }
     }
-    value.shops = src.shops;
+    // Publication-only holds survive the patrol hook rebuilding shops[].
+    const paused = src.pausedPublishShopIds === undefined ? [] : src.pausedPublishShopIds;
+    if (!Array.isArray(paused) || paused.some(id=>typeof id !== 'string' || !id.trim())) {
+      reasons.push('pausedPublishShopIds 必须是非空店铺 ID 组成的数组');
+    } else {
+      value.shops = src.shops.filter(s => s && !paused.includes(String(s.id ?? s.name).trim()));
+    }
   }
   return { ok: reasons.length === 0, value, reasons };
 }

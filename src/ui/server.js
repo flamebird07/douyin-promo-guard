@@ -474,7 +474,9 @@ function renderShops(rows) {
     // 计划发布列（2026-11-21）：账本投影 已成功/目标 + 最近一份状态与卡点原因
     var tdPub = document.createElement('td');
     var pp = s.planPublish || null;
-    if (!pp || pp.enabled !== true) {
+    if (pp && pp.publishPaused) {
+      tdPub.textContent = '暂停发布（已发 ' + pp.success + '/' + pp.target + '）';
+    } else if (!pp || pp.enabled !== true) {
       tdPub.textContent = '未启用';
       tdPub.className = 'muted';
     } else {
@@ -865,6 +867,11 @@ function readPlanPublishStatus(nowMs, publisherDir = PUBLISHER_DIR) {
       if (status.restToday) status.overall = 'catalog-rest-day';
     } catch (error) {
       status.readError = String(error.message);
+    }
+    if (cfg.pausedPublishShopIds?.includes(String(s.id ?? name))) {
+      status.publishPaused = true;
+      status.enabled = false;
+      if (last?.planId) status.lastPlanId = last.planId;
     }
     if (s.id) byShop[s.id] = status;
   }

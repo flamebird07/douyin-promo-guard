@@ -87,6 +87,11 @@ function validateDailyConfig(raw) {
     if (!absStr(login.cookieWorkDir)) reasons.push('login.cookieWorkDir 必须是非空绝对路径（现有商品分析普通工作副本）');
     if (!absStr(login.cookieSourceDir)) reasons.push('login.cookieSourceDir 必须是非空绝对路径（与 cookieWorkDir 同一现有商品分析工作根）');
   }
+  // 巡查会重建 shops，顶层选品目标须在每次读取时应用到所有自动发布店铺。
+  if (src.productsPerPlan !== undefined &&
+      (!Number.isInteger(src.productsPerPlan) || src.productsPerPlan < 1 || src.productsPerPlan > 30)) {
+    reasons.push('productsPerPlan 必须是 1..30 的整数');
+  }
   if (!Array.isArray(src.shops)) reasons.push('shops 必须是数组');
   else {
     const seen = new Set();
@@ -111,6 +116,9 @@ function validateDailyConfig(raw) {
       reasons.push('pausedPublishShopIds 必须是非空店铺 ID 组成的数组');
     } else {
       value.shops = src.shops.filter(s => s && !paused.includes(String(s.id ?? s.name).trim()));
+      if (src.productsPerPlan !== undefined) {
+        value.shops = value.shops.map(s => ({ ...s, productsPerPlan: src.productsPerPlan }));
+      }
     }
   }
   return { ok: reasons.length === 0, value, reasons };
@@ -200,7 +208,25 @@ function createDailyRunner(o = {}) {
   const opts = o || {};
   const configFile = opts.configFile || DEFAULT_CONFIG_FILE;
   const dataDir = opts.dataDir || DEFAULT_DATA_DIR;
-  const readFresh = () => readDailyConfig(configFile);
+  const readFresh = () => {
+    const c = readDailyConfig(configFile);
+    if (!opts.retryGuardFile || !c.ok) return c;
+    // 巡查间隔内店铺可能已停用、删店、减量或改价。只读核对，不覆盖巡查配置。
+    try {
+      const guard = JSON.parse(fs.readFileSync(opts.retryGuardFile, 'utf8'));
+      c.value.shops = c.value.shops.filter(s => {
+        const matches = guard.shops.filter(g => g.id === (s.id ?? s.name));
+        if (matches.length !== 1) return false;
+        const g = matches[0];
+        return g.enabled !== false && !g.deleted && (g.name || g.id) === s.name
+          && (g.cookieFile || g.id) === (s.cookieFile || s.id)
+          && String(g.accountId || '') === String(s.accountId || '')
+          && (g.targetRoi == null || g.targetRoi === s.targetRoi)
+          && (g.plansPerShopPerDay == null || g.plansPerShopPerDay === s.plansPerShopPerDay);
+      });
+      return c;
+    } catch (_) { return { ok:false, reasons:['retry-guard-config-unreadable'] }; }
+  };
 
   const initial = readFresh();
   if (!initial.ok) {
@@ -447,6 +473,7 @@ function createDailyRunner(o = {}) {
       dailyBudget: initial.value.dailyBudget,
     },
     ledgerFile,
+    retryOnly: opts.retryOnly === true,
     lockFile: ledgerFile + '.lock',
     lockStaleMs: opts.lockStaleMs,
     leaseDir,

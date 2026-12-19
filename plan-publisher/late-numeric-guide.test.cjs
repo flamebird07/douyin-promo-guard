@@ -32,7 +32,9 @@ const rp = require('./run-plans.cjs');
 // machine armed exactly at the leaf-pager scope read (the moment the live
 // numeric-leaf-guide-overlay-present stops happened).
 function lateGuidePagerHost(cfg = {}) {
-  const acct = String(wf.BUSINESS.accountId);
+  const acct = String(cfg.accountId || wf.BUSINESS.accountId);
+  let conflict = null;
+  const deselected = [];
   const cat = '全部';
   const baseIds = (cfg.baseIds || []).map(String);
   const baseSet = new Set(baseIds);
@@ -67,9 +69,12 @@ function lateGuidePagerHost(cfg = {}) {
     screenshot: async ({ path: screenshotPath, timeout }) => { screenshotCalls++; screenshotTimeout = timeout; fs.writeFileSync(screenshotPath, 'synthetic screenshot'); },
     evaluate: async (fn, arg) => {
     if (fn === rp.drawerSnapshotInPage) return drawerSnap();
-    if (fn === rp.selectNativeCardInPage) { selectCalls++; checked.add(String(arg)); return { id: String(arg), checked: true }; }
-    if (fn === rp.deselectNativeCardInPage) { checked.delete(String(arg)); return { id: String(arg), checked: false }; }
-    if (fn === rp.classifyAndCancelAutoPullInPage) return { kind: 'none', productIds: [] };
+    if (fn === rp.selectNativeCardInPage) { selectCalls++; checked.add(String(arg)); if (cfg.autoPull && selectCalls === 1) conflict = String(arg); return { id: String(arg), checked: true }; }
+    if (fn === rp.deselectNativeCardInPage) { deselected.push(String(arg)); checked.delete(String(arg)); return { id: String(arg), checked: false }; }
+    if (fn === rp.classifyAndCancelAutoPullInPage) return conflict
+      ? {kind:'observed', text:wf.AUTO_PULL_MARK+' 账户ID：'+acct+(cfg.autoPull==='account-only'?'':' 商品ID：'+conflict)}
+      : { kind: 'none', productIds: [] };
+    if (fn.name === 'cancelObservedAutoPullInPage') { conflict=null; return {cancelled:true}; }
     if (fn === rp.guidanceActionInPage) {
       if (arg && arg.mode === 'step') {
         guideSteps++;
@@ -145,15 +150,15 @@ function lateGuidePagerHost(cfg = {}) {
   } };
   const dayState = { lastSelected: [], attempted: [], cursor: { category: cat, page: cfg.cursorPage || 1, seenProductIds: [] } };
   const driver = rp.createRealDrivers({
-    page: pageObj, managerPage: {}, context: {}, dayState, onCatalogEnd: cfg.onCatalogEnd, persist: async () => {},
+    page: pageObj, managerPage: {}, context: {}, dayState, productsPerPlan: cfg.productsPerPlan, onCatalogEnd: cfg.onCatalogEnd, persist: async () => {},
     publishedIds: new Set(), attemptedSet: new Set(), hints: {}, accountId: acct,
     opened: {}, projectRoot: cfg.projectRoot || __dirname, planNumber: 1, runId: 'offline', nativeScrollTimeoutMs: cfg.timeoutMs || 1500,
     saveCookies: async () => { cookieSaves++; return guide === 'saveFail' ? { status: 'failed', reason: 'offline-stub-write-failed' } : { status: 'saved', count: 3, bytes: 128, domains: 1, conflict: false }; },
     persistFlags: async () => { flagSaves++; return { saved: true, count: 0 }; },
   });
-  return { page: pageObj, dayState, driver,
+  return { page: pageObj, dayState, driver, deselected,
     state: () => ({ submitClicks, selectCalls, leafClickCalls, nextClickCalls, readCalls, screenshotCalls, screenshotTimeout, catalogRereads, page, closed, cursorPage: dayState.cursor.page, guideSteps, cookieSaves, flagSaves }),
-    run: () => driver.browseProducts({ selectedIds: baseIds.slice(), needed: capacity, categories: [cat], onProgress: async () => {} }) };
+    run: () => driver.browseProducts({ selectedIds: baseIds.slice(), needed: (cfg.productsPerPlan ?? wf.BUSINESS.productsPerPlan) - baseIds.length, categories: [cat], onProgress: async () => {} }) };
 }
 
 test('LNG1 a known late overlay is handled by the real guidance phase (click+cookie+flags persisted once), then the fresh re-proven leaf advances once and fills 30', async () => {
@@ -591,4 +596,35 @@ test('a reset while replacing a batch still requires a page beyond the saved cur
   assert.deepEqual(result.selectedIds, thirdPageIds);
   assert.equal(host.state().leafClickCalls, 3);
   assert.equal(host.state().cursorPage, 3);
+});
+
+test('10 件目标在千川 30 件上限下停止选品，保留已有商品时只补差额', async () => {
+  for (const count of [0, 7]) {
+    const baseIds = Array.from({length: count}, (_, i) => '384581162524855900' + i);
+    const h = lateGuidePagerHost({ productsPerPlan: 10, baseIds });
+    const result = await h.run();
+    assert.equal(result.ok, true);
+    assert.equal(new Set(result.selectedIds).size, 10);
+    assert.equal(h.state().selectCalls, 10 - count);
+    assert.equal(h.state().submitClicks, 1);
+  }
+});
+
+test('非默认店自动拉取冲突只取消商品，继续补满十件', async () => {
+  const accountId = '1234567890123456';
+  const h = lateGuidePagerHost({accountId, autoPull:true, productsPerPlan:10});
+  const result=await h.run();
+  assert.equal(result.ok,true);
+  assert.deepEqual(h.deselected,['3845811625248551000']);
+  assert.equal(result.selectedIds.length,10);
+  assert(!result.selectedIds.includes(h.deselected[0]));
+  assert.deepEqual(h.dayState.autoPullExcluded,h.deselected);
+  assert.equal(h.state().submitClicks,1);
+});
+
+test('弹窗只有账户 ID 时拒绝猜测商品，不取消或提交',async()=>{
+  const h=lateGuidePagerHost({accountId:'1234567890123456',autoPull:'account-only',productsPerPlan:10});
+  await assert.rejects(h.run(),/auto-pull-ids-unknown/);
+  assert.deepEqual(h.deselected,[]);
+  assert.equal(h.state().submitClicks,0);
 });

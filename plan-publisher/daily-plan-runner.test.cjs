@@ -95,7 +95,7 @@ function makeSpyDeps(daySuccessMap, opts = {}) {
     // 与 run-plans.cjs runScheduledPlan 相同的调用形状：runPlan(business, planOpts)
     runPlan: async (business, planOpts) => {
       calls.runPlan.push({
-        shop: business.shop, accountId: business.accountId, roi: business.roi,
+        shop: business.shop, accountId: business.accountId, roi: business.roi, productsPerPlan: business.productsPerPlan,
         dailyBudget: planOpts.dailyBudget, plansPerShopPerDay: planOpts.plansPerShopPerDay,
         autoConfirm: planOpts.autoConfirm,
         hasOpenShop: typeof planOpts.openShop === 'function',
@@ -500,4 +500,21 @@ test('predispatch discovery retries survive restart and never replay an unresolv
   await restarted.tick();
   assert.equal(spy.calls.runPlan.length, 2);
   assert.equal(readJson(ledger).days[DATE].shops.jin.entries[1].status, 'unknown');
+});
+
+test('全局选品数在巡查重建店铺后传入每次自动派发，保留 ROI 和预算', async () => {
+  const env = makeEnv();
+  env.writeCfg({ productsPerPlan: 10, plansPerShopPerDay: 1 });
+  const spy = makeSpyDeps({});
+  await makeRunner(env, spy, { ms: T0 }).tick();
+  assert.strictEqual(spy.calls.runPlan.length, SHOPS.length);
+  for (const c of spy.calls.runPlan) {
+    assert.strictEqual(c.productsPerPlan, 10);
+    assert.strictEqual(c.roi, SHOPS.find(shop => shop.name === c.shop).targetRoi ?? 15);
+    assert.strictEqual(c.dailyBudget, 300);
+  }
+  for (const productsPerPlan of [0, 31, 1.5, '10']) {
+    env.writeCfg({ productsPerPlan });
+    assert.strictEqual(RUNNER.readDailyConfig(env.cfgFile).ok, false);
+  }
 });

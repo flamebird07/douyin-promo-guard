@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>ROI_ACCOUNT_ID</key>
+		<string>ACCOUNT_ID</string>
+		<key>ROI_SHOP_NAME</key>
+		<string>SHOP_NAME</string>
+	</dict>
+	<key>Label</key>
+	<string>com.flamebird07.roi-SHOP_KEY</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/opt/node@24/bin/node</string>
+		<string>scripts/jin-roi-trial.cjs</string>
+	</array>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>StandardErrorPath</key>
+	<string>/absolute/path/to/douyin-promo-guard/logs/roi-SHOP_KEY.err.log</string>
+	<key>StandardOutPath</key>
+	<string>/absolute/path/to/douyin-promo-guard/logs/roi-SHOP_KEY.log</string>
+	<key>StartCalendarInterval</key>
+	<array>
+		<dict>
+			<key>Minute</key>
+			<integer>17</integer>
+		</dict>
+		<dict>
+			<key>Minute</key>
+			<integer>47</integer>
+		</dict>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/absolute/path/to/douyin-promo-guard</string>
+</dict>
+</plist>

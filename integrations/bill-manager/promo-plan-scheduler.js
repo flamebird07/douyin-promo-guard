@@ -238,6 +238,34 @@ function canRetryDiscovery(rec, limit) {
   });
 }
 
+// 独立重试只处理已有到期记录。先在本地预检，再拿到发布锁后按最新账本复核。
+function isDueRetry(rec, limit, now, maxAttempts = Infinity) {
+  if (!rec || !Number.isInteger(rec.plans) || rec.plans < 0 || rec.plans >= limit ||
+      rec.frozen || rec.confirmationId || rec.nonce || rec.manifestHash || rec.catalogRestDate ||
+      !rec.entries || typeof rec.entries !== 'object' || Array.isArray(rec.entries)) return false;
+  const n = rec.plans + 1;
+  for (const [key,e] of Object.entries(rec.entries)) {
+    if (!e || String(e.planNumber) !== key || !Number.isInteger(e.planNumber) || e.planNumber < 1) return false;
+    if (e.planNumber < n) {
+      if (e.status !== 'success' || !e.planId) return false;
+    } else if (e.planNumber !== n || e.planId || e.confirmationId || e.manifestHash || e.nonce || e.frozen) return false;
+  }
+  const due = timer => Number.isInteger(timer?.attempts) && timer.attempts >= 0 &&
+    typeof timer.nextAt === 'string' && Date.parse(timer.nextAt) <= now;
+  if (rec.status === 'blocked') return canRetryDiscovery(rec, maxAttempts) && due(rec.discoveryRetry);
+  if (rec.status !== 'unsubmitted' || !due(rec.retry) || rec.retry.attempts >= maxAttempts) return false;
+  const e = rec.entries[n];
+  const history = rec.retryHistory?.at(-1);
+  if (!e || history?.planNumber !== n || history.at !== rec.retry.lastAt) return false;
+  if (history.proof?.method === 'scheduler-release-prepublication') {
+    return rec.retry.attempts === 0 && ['preparation-stopped','unsubmitted','failed'].includes(e.status);
+  }
+  return e.retryable === true && e.attempt === rec.retry.attempts &&
+    ((e.status === 'preparation-stopped' && history.proof?.method === 'preparation-closure') ||
+     (e.status === 'unsubmitted' && history.proof?.method === 'pre-navigation-open-failed'));
+}
+
+
 /**
  * S129 陈旧准备状态收敛判据：**只**凭本店本日账本 entries 的完整成功证据返回 true。
  * 要求 entries 恰好覆盖 1..shopLimit 每一份，每份 status==='success'、planNumber 唯一且
@@ -765,6 +793,7 @@ function createScheduler(opts = {}) {
 
         const shopId = String(shop.id != null ? shop.id : shop.name);
         const shopLimit = resolveShopPlansPerDay(shop, cfg.plansPerShopPerDay);
+        if (o.retryOnly && !isDueRetry(ledger.days[t.date]?.shops?.[shopId], shopLimit, nowMs(), maxUnsubmittedRetries)) continue;
         const rec = shopDay(ledger, t.date, shopId);
         if (opts.readCatalogRest) {
           try {
@@ -1086,6 +1115,7 @@ function createScheduler(opts = {}) {
         }
         if (stopped === 'disabled' || stopped === 'cross-day') { interrupted = stopped; break; }
       }
+      if (o.retryOnly && !results.length) return { skipped: 'no-due-retry' };
       // 当日容器必须先于 lastRunAt 存在：空店/全删除名单循环零执行时旧代码在此
       // TypeError（不得因此把删店改活避错）；此处只初始化容器，不派发任何发布。
       dayRecord(ledger, t.date).lastRunAt = new Date(nowMs()).toISOString();
@@ -1233,6 +1263,7 @@ function bootScheduler(opts = {}) {
 
 module.exports = {
   DEFAULT_PLAN_PUBLISHING,
+  isDueRetry,
   MAX_PER_SHOP_OVERRIDE,
   parseHm,
   resolveShopPlansPerDay,

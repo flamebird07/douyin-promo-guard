@@ -94,8 +94,12 @@ async function run(mode) {
       saveCookies: async () => ({ status: 'skipped' }),
     };
     async function invoke(business, opts) {
+      assert.equal(business.productsPerPlan, productIds.length);
+      if (mode === 'product-count-drift') {
+        writeJson(configFile, { ...readJson(configFile), productsPerPlan: productIds.length + 1 });
+      }
       returned = await rp.runScheduledPlan(
-        { ...business, boundAccounts, productsPerPlan: productIds.length },
+        { ...business, boundAccounts },
         {
           ...opts, loadConfig: () => configured, projectRoot, stateRoot: root, businessDate: date,
           nowMs: () => now, planNumber: 2, plansPerShopPerDay: 2,
@@ -141,7 +145,7 @@ async function run(mode) {
     const configFile = path.join(root, 'runner.json');
     const dataDir = path.join(root, 'runner-data');
     writeJson(configFile, {
-      ...policy, time: '08:00', timezone: 'Asia/Shanghai', adapterRoot: projectRoot, stateRoot: root,
+      ...policy, productsPerPlan: productIds.length, time: '08:00', timezone: 'Asia/Shanghai', adapterRoot: projectRoot, stateRoot: root,
       login: { cookieWorkDir: root, cookieSourceDir: root }, shops: [shop],
     });
     writeJson(path.join(dataDir, 'ledger.json'), { version: 1, days: { [date]: { shops: { [shop.id]: {
@@ -236,4 +240,13 @@ test('historical publish-unknown does not auto-unlock', async () => {
   assert.equal(got.preparationCalls, 0);
   assert.equal(got.publishGateCalls, 0);
   assert.equal(got.stateUnchanged, true);
+});
+
+test('a product count change after dispatch stops before the publish gate', async () => {
+  const got = await run('product-count-drift');
+  assert.equal(got.publishGateCalls, 0);
+  assert.equal(got.actualDispatches, 0);
+  assert.equal(got.attemptsUnchanged, true);
+  assert.equal(got.priorSuccess, 'success');
+  assert.match(got.reason, /shop-products-per-plan-drift/);
 });

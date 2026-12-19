@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.flamebird07.promo-plan-retry</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/opt/node@24/bin/node</string>
+		<string>plan-publisher/retry-due.cjs</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/absolute/path/to/douyin-promo-guard/logs/plan-retry.err.log</string>
+	<key>StandardOutPath</key>
+	<string>/absolute/path/to/douyin-promo-guard/logs/plan-retry.log</string>
+	<key>StartInterval</key>
+	<integer>60</integer>
+	<key>WorkingDirectory</key>
+	<string>/absolute/path/to/douyin-promo-guard</string>
+</dict>
+</plist>

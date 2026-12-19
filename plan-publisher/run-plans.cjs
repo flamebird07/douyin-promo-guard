@@ -1784,6 +1784,7 @@ function categoryIsActive(snap, category) {
   const norm=x=>String(x||'').replace(/\s/g,'').replace(/流量扶持/g,'');
   return (snap&&snap.activeTabs||[]).some(t=>norm(t)===category||category==='搜索趋势'&&norm(t)==='搜索趋势推荐');
 }
+// 千川选品和绑号抽屉的上限仍是 30，与单份计划的选品目标分开校验。
 function pickerBatchStateMatches(snap, baseSelectedCount, batchSelectedCount) {
   const capacity=wf.BUSINESS.productsPerPlan-baseSelectedCount;
   return !!snap&&snap.ok===true&&Number.isInteger(baseSelectedCount)&&baseSelectedCount>=0
@@ -5599,7 +5600,9 @@ function createRealDrivers(ctx) {
     const observed=await page.evaluate(classifyAndCancelAutoPullInPage);
     if(observed.kind==='none')return observed;
     if(observed.kind!=='observed')throw new Error(observed.reason||'unknown-dialog-state');
-    const classified=wf.classifyAddDialog(observed.text);
+    // 弹窗同时列出商品和千川账户。必须排除本次已核实的账户，不能用默认店。
+    if (!/^\d{6,24}$/.test(String(accountId))) throw new Error('auto-pull-account-unverified');
+    const classified=wf.classifyAddDialog(observed.text,{accountId});
     if(classified.action!=='cancel')throw new Error(classified.reason||'unknown-add-dialog');
     await page.evaluate(cancelObservedAutoPullInPage,observed.text);
     await until(()=>page.evaluate(classifyAndCancelAutoPullInPage),x=>x.kind==='none',8000,'auto-pull-cancel');
@@ -5760,9 +5763,9 @@ function createRealDrivers(ctx) {
     try { snap=await drawer(); } catch (_) { snap=await openPicker(); }
     let selectedIds=(input.selectedIds||[]).map(String);
     const baseSelectedCount=selectedIds.length;
-    const expectedCapacity=Number(input.needed==null?wf.BUSINESS.productsPerPlan-baseSelectedCount:input.needed);
-    if(!Number.isInteger(expectedCapacity)||expectedCapacity<1||expectedCapacity>30||baseSelectedCount+expectedCapacity!==wf.BUSINESS.productsPerPlan)throw new Error('picker-remaining-capacity-does-not-match-plan');
-    if(expectedCapacity!==wf.BUSINESS.productsPerPlan-baseSelectedCount||!pickerBatchStateMatches(snap,baseSelectedCount,0))throw new Error('picker-initial-batch-count-or-capacity-mismatch');
+    const expectedCapacity=Number(input.needed==null?productsPerPlan-baseSelectedCount:input.needed);
+    if(!Number.isInteger(expectedCapacity)||expectedCapacity<1||expectedCapacity>30||baseSelectedCount+expectedCapacity!==productsPerPlan)throw new Error('picker-remaining-capacity-does-not-match-plan');
+    if(expectedCapacity!==productsPerPlan-baseSelectedCount||!pickerBatchStateMatches(snap,baseSelectedCount,0))throw new Error('picker-initial-batch-count-or-capacity-mismatch');
     const visibleChecked=snap.cards.filter(c=>c.checked===true&&c.id).map(c=>String(c.id));
     if(visibleChecked.some(id=>!selectedIds.includes(id)))throw new Error('restored-selection-does-not-match-persisted-state');
     // S21: one browseProducts run is one picker epoch. Position entries only ever live for
@@ -5902,7 +5905,7 @@ function createRealDrivers(ctx) {
           ?(tab?{epoch:pickerEpoch,cat,tab,native:true}:null)
           :(cat==='全部'?{epoch:pickerEpoch,cat,page:pageNo}:null);
         for(const raw of snap.cards) {
-          if(selectedIds.length>=wf.BUSINESS.productsPerPlan)break;
+          if(selectedIds.length>=productsPerPlan)break;
           const id=String(raw.id);
           if(selectedIds.includes(id)||publishedIds.has(id)||autoPullExcluded.has(id)
             ||(attemptedSet.has(id)&&(!reusePriorAttempts||attemptedInDraft.has(id))))continue;
@@ -5930,13 +5933,13 @@ function createRealDrivers(ctx) {
         const latest=await drawer();
         if(!pickerBatchStateMatches(latest,baseSelectedCount,selectedIds.length-baseSelectedCount))throw new Error('picker-footer-count-drift');
         if(latest.cards.filter(c=>c.checked===true&&c.id).some(c=>!selectedIds.includes(String(c.id))))throw new Error('picker-visible-selection-drift');
-        if(selectedIds.length>=wf.BUSINESS.productsPerPlan){
+        if(selectedIds.length>=productsPerPlan){
           const submit=await commitPicker({baseSelectedCount,expectedCapacity});
-          if(submit&&submit.submitted===true)return {ok:true,selectedIds:selectedIds.slice(0,wf.BUSINESS.productsPerPlan),hints,attempted:[...attemptedSet],cursor:dayState.cursor,nativeForwardObserved};
+          if(submit&&submit.submitted===true)return {ok:true,selectedIds:selectedIds.slice(0,productsPerPlan),hints,attempted:[...attemptedSet],cursor:dayState.cursor,nativeForwardObserved};
           const cancelled=new Set((submit&&submit.productIds||[]).map(String));
           if(!submit||submit.autoPullCancelled!==true||!cancelled.size||[...cancelled].some(id=>!selectedIds.includes(id)))throw new Error('picker-submit-result-unknown');
           selectedIds=selectedIds.filter(id=>!cancelled.has(id));
-          if(selectedIds.length<baseSelectedCount||selectedIds.length>=wf.BUSINESS.productsPerPlan)throw new Error('auto-pull-deselection-count-invalid');
+          if(selectedIds.length<baseSelectedCount||selectedIds.length>=productsPerPlan)throw new Error('auto-pull-deselection-count-invalid');
           dayState.lastSelected=selectedIds.slice();dayState.attempted=[...attemptedSet];dayState.hints=hints;await persist(dayState);
           await input.onProgress({...dayState,lastSelected:selectedIds,hints,attempted:[...attemptedSet],cursor:dayState.cursor});
           // A submit-time auto-pull cancellation invalidates only its identified
@@ -6000,7 +6003,7 @@ function createRealDrivers(ctx) {
     }
     // Keep the picker epoch alive while confirming a short batch. Auto-pull conflicts
     // may refer to selections on earlier pages and need the original verified positions.
-    while(lastPageReached&&selectedIds.length>baseSelectedCount&&selectedIds.length<30){
+    while(lastPageReached&&selectedIds.length>baseSelectedCount&&selectedIds.length<productsPerPlan){
       const previousCount=selectedIds.length;
       const submitted=await commitPicker({baseSelectedCount,expectedCapacity:previousCount-baseSelectedCount,allowPartial:true});
       if(submitted.submitted===true){
@@ -6019,17 +6022,17 @@ function createRealDrivers(ctx) {
     return {ok:false,reason:'catalog-exhausted-or-safe-pagination-boundary',lastPageReached,selectedIds,hints,attempted:[...attemptedSet],cursor:dayState.cursor};
     } finally { pickerRunContext=null;selectedPositions.clear();transport.detach(); }
   }
-  async function commitPicker({baseSelectedCount=0,expectedCapacity=wf.BUSINESS.productsPerPlan,allowPartial=false}={}) {
+  async function commitPicker({baseSelectedCount=0,expectedCapacity=productsPerPlan,allowPartial=false}={}) {
     const snap=await drawer();
     const n=dayState.lastSelected.length;
     const uniq=new Set(dayState.lastSelected.map(String)).size;
     if(allowPartial===true){
-      // 目录耗尽：允许提交 1..29；footer 分母仍为 30（remainingCapacity 字段实为上限）。
-      if(!Number.isInteger(expectedCapacity)||expectedCapacity<1||baseSelectedCount+expectedCapacity>29)throw new Error('picker-partial-capacity-invalid');
+      // 目录耗尽：允许少于计划目标；footer 分母仍为 30（remainingCapacity 字段实为上限）。
+      if(!Number.isInteger(expectedCapacity)||expectedCapacity<1||baseSelectedCount+expectedCapacity>=productsPerPlan)throw new Error('picker-partial-capacity-invalid');
       if(n!==baseSelectedCount+expectedCapacity||uniq!==n)throw new Error('picker-partial-selection-count-mismatch');
       if(!pickerBatchStateMatches(snap,baseSelectedCount,expectedCapacity))throw new Error('picker-partial-batch-state-mismatch');
-    }else if(!pickerBatchStateMatches(snap,baseSelectedCount,expectedCapacity)||baseSelectedCount+expectedCapacity!==wf.BUSINESS.productsPerPlan||n!==wf.BUSINESS.productsPerPlan||uniq!==wf.BUSINESS.productsPerPlan){
-      throw new Error('picker-selection-not-exactly-30');
+    }else if(!pickerBatchStateMatches(snap,baseSelectedCount,expectedCapacity)||baseSelectedCount+expectedCapacity!==productsPerPlan||n!==productsPerPlan||uniq!==productsPerPlan){
+      throw new Error('picker-selection-not-exactly-'+productsPerPlan);
     }
     const selected=dayState.lastSelected.map(String);
     const obs=await observe();const next=obs.elements.filter(e=>e.text==='下一步'&&e.tag==='BUTTON');
@@ -6060,7 +6063,7 @@ function createRealDrivers(ctx) {
   // "no review failure": an unstable window returns stable:false with the last rows so
   // the caller's existing readiness gate stops honestly.
   async function awaitMainTableStable({capacity}={}) {
-    const cap = Number.isInteger(capacity) ? capacity : 30;
+    const cap = Number.isInteger(capacity) ? capacity : productsPerPlan;
     const windowMs = Number.isInteger(ctx.reviewStableMs) && ctx.reviewStableMs > 0 ? ctx.reviewStableMs : 2500;
     const sigOf = rows => rows.map(r => [r.productId, r.manualAccounts, r.manualEvidence === true ? 1 : r.manualEvidence === false ? 0 : 'u', r.autoPullOnly === true ? 1 : 0, r.reviewFailed === true ? 1 : 0, r.alreadyPlanned === true ? 1 : 0].join(':')).join('|');
     const deadline = Date.now() + windowMs + 6000;
@@ -6097,8 +6100,8 @@ function createRealDrivers(ctx) {
   }
   async function bindAccountsToAllInner({productIds,catalogExhaustedPartial=false}) {
     const ids=(productIds||[]).map(String);
-    const partialSize=catalogExhaustedPartial===true&&ids.length>=1&&ids.length<30;
-    if((ids.length!==30&&!partialSize)||new Set(ids).size!==ids.length)return {ok:false,reason:partialSize?'product-ids-not-unique':'product-ids-not-exactly-30'};
+    const partialSize=catalogExhaustedPartial===true&&ids.length>=1&&ids.length<productsPerPlan;
+    if((ids.length!==productsPerPlan&&!partialSize)||new Set(ids).size!==ids.length)return {ok:false,reason:partialSize?'product-ids-not-unique':'product-ids-not-exactly-'+productsPerPlan};
     // 2026-11-21 绑定阶段引导浮窗清理：创建页引导（带「跳过/我知道了」）会在绑定抽屉
     // 交互期间弹出/残留，遮住抽屉导致逐商品切换每次都等满 nativeTimeoutMs（30×15s 起）。
     // 绑定开始前先清一次（跳过优先；未持引导则零动作），不改变任何 fail-closed 门。
@@ -6691,10 +6694,10 @@ function createRealDrivers(ctx) {
       let after;
       try {
         after=await until(()=>page.evaluate(bindingDrawerSnapshotInPage),
-          s=>bindingAccountsSnapshotSettled(s,resolvedTargets,productsPerPlan),
+          s=>bindingAccountsSnapshotSettled(s,resolvedTargets,30),
           nativeTimeoutMs,'native-header-select-all');
       } catch(_) { after=await page.evaluate(bindingDrawerSnapshotInPage); }
-      if(!bindingAccountsSnapshotSettled(after,resolvedTargets,productsPerPlan))return {ok:false,reason:'native-header-select-all-not-confirmed'};
+      if(!bindingAccountsSnapshotSettled(after,resolvedTargets,30))return {ok:false,reason:'native-header-select-all-not-confirmed'};
       // Before the batch is applied, confirm the SAME captured active product / same batch panel set
       // is still current: the header fresh-wait must not have let the drawer switch out from under
       // the anchor, or the batch would run on the wrong scope.
@@ -7033,11 +7036,11 @@ function createRealDrivers(ctx) {
     // Proven bind failures and the ACTUAL main rows are provenance only: every removal
     // below still requires explicit current-row evidence, so an unknown binding result
     // (unauthorized account / unknown load / gray checkbox) can never delete a product.
-    if(repairMode==='whole-batch-removal'&&(!Array.isArray(removeIds)||removeIds.length<1||removeIds.length>30))return {ok:false,reason:'whole-batch-removal-size-mismatch'};
-    if(repairMode==='partial-removal'&&(!Array.isArray(removeIds)||removeIds.length<1||removeIds.length>=30))return {ok:false,reason:'partial-removal-size-mismatch'};
+    if(repairMode==='whole-batch-removal'&&(!Array.isArray(removeIds)||removeIds.length<1||removeIds.length>productsPerPlan))return {ok:false,reason:'whole-batch-removal-size-mismatch'};
+    if(repairMode==='partial-removal'&&(!Array.isArray(removeIds)||removeIds.length<1||removeIds.length>=productsPerPlan))return {ok:false,reason:'partial-removal-size-mismatch'};
     // 2026-11-22 用户：可选目录耗尽时不要重开选品；只删不可绑，用剩余已绑直接发布。
     if(repairMode==='remove-only-publish'){
-      if(!Array.isArray(removeIds)||removeIds.length<1||removeIds.length>=30)return {ok:false,reason:'remove-only-publish-size-mismatch'};
+      if(!Array.isArray(removeIds)||removeIds.length<1||removeIds.length>=productsPerPlan)return {ok:false,reason:'remove-only-publish-size-mismatch'};
     }
     const cursorBefore=dayState.cursor?{...dayState.cursor,seenProductIds:[...(dayState.cursor.seenProductIds||[])]}:null;
     // A hover-tooltip duplicate proof belongs to THIS batch's exact product/account set; it
@@ -7142,29 +7145,29 @@ function createRealDrivers(ctx) {
     try { afterRows = await readMainTable(); }
     catch (e) {
       // 整批删光后偶发仍读不到表头：若本轮确实删了满容量，按空草稿继续选品。
-      if (repairMode === 'whole-batch-removal' && removeIds.length === 30
+      if (repairMode === 'whole-batch-removal' && removeIds.length === productsPerPlan
         && /creation-table-not-unique-or-empty/.test(String((e && e.message) || e))) {
         afterRows = [];
       } else {
         return { ok: false, reason: 'repair-after-removal-table-unreadable:' + String((e && e.message) || e) };
       }
     }
-    if (repairMode === 'whole-batch-removal' && removeIds.length === 30 && afterRows.length !== 0) {
+    if (repairMode === 'whole-batch-removal' && removeIds.length === productsPerPlan && afterRows.length !== 0) {
       return { ok: false, reason: 'whole-batch-removal-rows-remain:' + afterRows.length };
     }
     dayState.lastSelected=afterRows.map(r=>String(r.productId));dayState.attempted=[...attemptedSet];await persist(dayState);
     // 目录耗尽：只删不补，剩余已绑行直接交给后续配置/发布（容量可为 1..29）。
     if(repairMode==='remove-only-publish'){
       const kept=afterRows.map(r=>String(r.productId));
-      if(kept.length<1||kept.length>29)return {ok:false,reason:'remove-only-publish-remaining-count-invalid:'+kept.length};
+      if(kept.length<1||kept.length>=productsPerPlan)return {ok:false,reason:'remove-only-publish-remaining-count-invalid:'+kept.length};
       if(removeIds.some(id=>kept.includes(String(id))))return {ok:false,reason:'remove-only-publish-removed-id-still-present'};
       dayState.lastSelected=kept;dayState.hints=hints;await persist(dayState);
       return {ok:true,mainRows:afterRows,selectedCount:kept.length,progress:true,mode:'remove-only-publish',catalogExhaustedPartial:true,bindFailedIds:(failedIds||[]).map(String),backfillCount:0};
     }
     const snap=await openPicker();
     const selected=dayState.lastSelected.map(String);
-    if(selected.length!==30-removeIds.length||snap.selectedCount!==0||snap.remainingCapacity!==30-selected.length)throw new Error('post-removal-picker-selected-count-mismatch');
-    const browseArgs={selectedIds:selected,needed:30-selected.length,hints,publishedSet:new Set(publishedIds),attemptedSet,cursor:dayState.cursor,categories:wf.CATEGORY_TAB_ORDER,onProgress,requireNextPage:requireNextPage===true};
+    if(selected.length!==productsPerPlan-removeIds.length||snap.selectedCount!==0||snap.remainingCapacity!==30-selected.length)throw new Error('post-removal-picker-selected-count-mismatch');
+    const browseArgs={selectedIds:selected,needed:productsPerPlan-selected.length,hints,publishedSet:new Set(publishedIds),attemptedSet,cursor:dayState.cursor,categories:wf.CATEGORY_TAB_ORDER,onProgress,requireNextPage:requireNextPage===true};
     let result;
     try {
       result=await browseProducts(browseArgs);
@@ -7231,7 +7234,7 @@ function createRealDrivers(ctx) {
     }
     dayState.lastSelected=newIds;dayState.hints=hints;dayState.attempted=[...attemptedSet];await persist(dayState);
     const rows=await readMainTable();
-    const expectedCount=result.catalogExhaustedPartial===true&&result.lastPageReached===true ? newIds.length : 30;
+    const expectedCount=result.catalogExhaustedPartial===true&&result.lastPageReached===true ? newIds.length : productsPerPlan;
     if(rows.length!==expectedCount||new Set(rows.map(r=>String(r.productId))).size!==expectedCount||rows.some(r=>!newIds.includes(String(r.productId)))||newIds.some(id=>!rows.some(r=>String(r.productId)===id)))return {ok:false,reason:'repair-final-rows-do-not-match-final-picker'};
     dayState.lastSelected=newIds;dayState.hints=hints;await persist(dayState);
     return {ok:true,mainRows:rows,selectedCount:newIds.length,progress:true,mode:repairMode||null,
@@ -8531,7 +8534,7 @@ async function main() {
     console.log(JSON.stringify({op:'guidance-restore-init',registered:guidanceRestore.registered===true,count:guidanceRestore.count||0,reason:guidanceRestore.reason||null}));
     const runId='plan-publisher-'+date+'-'+crypto.randomBytes(8).toString('hex');
     const history=wf.loadPublishedStore(PUBLISHED_FILE,paths.seedFile,business.accountId);
-    const publishedIds=new Set(history.publishedIds.map(String));
+    const publishedIds=wf.selectionIdsForDay(history, state, date);
     const consumedToday=Object.values(attempts.consumed||{}).filter(r=>r.businessDate===date&&r.status==='success');
     // S17：本日份数必须把**已证明的手动原生 UI 发布事实**一并算入（否则会把已真实发布的
     // 第 1 份当未发布、从 1 重新准备）。无手动事实时与 consumedToday.length+1 逐字一致。
@@ -8622,7 +8625,7 @@ async function main() {
           wf.persistDayState(STATE_FILE,updated);dayState=updated;
           if(outcome==='success') {
             const newStore=wf.appendPublished(wf.loadPublishedStore(PUBLISHED_FILE,paths.seedFile,business.accountId),{productIds:frozen.productIds,planId:result.planId,date});
-            wf.persistPublished(PUBLISHED_FILE,newStore);publishedIds.clear();for(const id of newStore.publishedIds)publishedIds.add(String(id));
+            wf.persistPublished(PUBLISHED_FILE,newStore);for(const id of frozen.productIds)publishedIds.add(String(id));
             updated.plans=[...(updated.plans||[]),{planNumber,status:'success',planId:String(result.planId),manifestHash:frozen.manifestHash}];
             if(planNumber===1)updated.firstPublishedPlan={planNumber:1,status:'success',planId:String(result.planId),account_id:business.accountId,product_ids:frozen.productIds.slice(),planName:frozen.planName,manifestHash:frozen.manifestHash,businessDate:date,runId};
           }
@@ -8995,6 +8998,7 @@ async function runScheduledPlan(businessInput, opts) {
       if (shop.deleted === true) return 'shop-deleted';
       if (shop.accountId != null && String(shop.accountId) !== '' && String(shop.accountId) !== String(business.accountId)) return 'shop-account-drift';
       if (shop.targetRoi != null && String(shop.targetRoi) !== String(business.roi)) return 'shop-roi-drift';
+      if (Number(shop.productsPerPlan ?? wf.BUSINESS.productsPerPlan) !== business.productsPerPlan) return 'shop-products-per-plan-drift';
     }
     return null;
   }
@@ -9084,7 +9088,7 @@ async function runScheduledPlan(businessInput, opts) {
     const guidanceRestore = await installGuidanceRestore(context, business.accountId, guidanceScope.restoreOptions);
     log('info', 'scheduled-guidance-restore ' + (guidanceRestore.registered === true) + ' ' + (guidanceRestore.reason || ''));
     const history = wf.loadPublishedStore(PUBLISHED_FILE, paths.seedFile, business.accountId);
-    const publishedIds = new Set(history.publishedIds.map(String));
+    const publishedIds = wf.selectionIdsForDay(history, dayStateInitial, businessDate);
     for (const record of Object.values(attempts.consumed)) {
       if (record.status === 'expired-unresolved') {
         const prior = record.quarantine.active.frozen;
@@ -9442,7 +9446,7 @@ async function runScheduledPlan(businessInput, opts) {
       if (outcome === 'success') {
         const newStore = wf.appendPublished(wf.loadPublishedStore(PUBLISHED_FILE, paths.seedFile, business.accountId), { productIds: frozen.productIds, planId: res.planId, date: businessDate });
         wf.persistPublished(PUBLISHED_FILE, newStore);
-        publishedIds.clear(); for (const id of newStore.publishedIds) publishedIds.add(String(id));
+        for (const id of frozen.productIds) publishedIds.add(String(id));
         updated.plans = [...(updated.plans || []), { planNumber, status: 'success', planId: String(res.planId), manifestHash: frozen.manifestHash }];
         if (planNumber === 1) updated.firstPublishedPlan = { planNumber: 1, status: 'success', planId: String(res.planId), account_id: business.accountId, product_ids: frozen.productIds.slice(), planName: frozen.planName, manifestHash: frozen.manifestHash, businessDate, runId };
       }

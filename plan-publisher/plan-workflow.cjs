@@ -174,7 +174,7 @@ function readPublishedSeed(seedFile) {
     ? seed.productIds.map(String) : fromPlans;
   return {
     ids,
-    plans: (seed.plans || []).map(p => ({ planId: String(p.planId), date: p.date || null })),
+    plans: (seed.plans || []).map(p => ({ planId: String(p.planId), date: p.date || null, productIds: (p.product_ids || []).map(String) })),
     accountId: seed.accountId != null ? String(seed.accountId) : null,
   };
 }
@@ -208,8 +208,33 @@ function loadPublishedStore(file, seedFile, expectedAccountId) {
 
 function appendPublished(store, plan) {
   const ids = [...new Set([...store.publishedIds, ...(plan.productIds || []).map(String)])];
-  const plans = [...(store.plans || []), { planId: String(plan.planId), date: plan.date || null }];
+  const plans = [...(store.plans || []), { planId: String(plan.planId), date: plan.date || null, productIds: (plan.productIds || []).map(String) }];
   return { seeded: false, seededFrom: store.seededFrom || null, publishedIds: ids, plans };
+}
+
+// 累计 publishedIds 仅用于历史核验。选品和补选共用上海业务日内的排除集合。
+function selectionIdsForDay(store, state, date) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('invalid-selection-date');
+  const sameDay = state?.businessDate === date;
+  const ids = new Set(sameDay ? (state.alreadyPlannedIds || []).map(String) : []);
+  const today = store.plans.filter(p => (p.date || p.businessDate) === date);
+  for (const plan of today) {
+    for (const id of plan.productIds || []) ids.add(String(id));
+  }
+  // 旧账本没有逐计划商品明细。只取当天成功回执和当天尝试过的历史发布商品。
+  if (sameDay && today.some(p => !Array.isArray(p.productIds))) {
+    const receipts = new Set(today.map(p => String(p.planId)));
+    const first = state.firstPublishedPlan;
+    if (first && receipts.has(String(first.planId))) {
+      for (const id of first.product_ids || []) ids.add(String(id));
+    }
+    if (state.active && receipts.has(String(state.active.planId))) {
+      for (const id of state.active.frozen?.productIds || []) ids.add(String(id));
+    }
+    const attempted = new Set((state.attempted || []).map(String));
+    for (const id of store.publishedIds) if (attempted.has(String(id))) ids.add(String(id));
+  }
+  return ids;
 }
 
 function persistPublished(file, store) { atomicWriteJson(file, store); }
@@ -256,6 +281,7 @@ function loadDayState(file, businessDate) {
       page: Number.isInteger(p.page) && p.page >= 1 ? p.page : 1,
       category: CATEGORY_TAB_ORDER.includes(p.category) ? p.category : CATEGORY_TAB_ORDER[0],
       lastSelected: Array.isArray(p.lastSelected) ? p.lastSelected.map(String) : [],
+      alreadyPlannedIds: (p.alreadyPlannedIds || []).map(String),
       attempted: Array.isArray(p.attempted) ? p.attempted.map(String) : [],
       autoPullExcluded: Array.isArray(p.autoPullExcluded) ? p.autoPullExcluded.map(String) : [],
       catalogFallbackToAll: p.catalogFallbackToAll === true,
@@ -1109,7 +1135,7 @@ async function preparePlan(deps) {
   }
 
   // 2) deterministic selection across category tabs / pages up to 30 unique valid
-  //    products, honoring published history + per-day attempted set + same-day cursor.
+  //    products, honoring today’s publications, attempts and cursor.
   // 目录耗尽且已选 ≥1：提交剩余 N 并继续发布（用户 2026-11-22）。
   let catalogExhaustedPartial = false;
   let effectiveCapacity = biz.productsPerPlan;
@@ -1273,11 +1299,15 @@ async function preparePlan(deps) {
   let bindingRows = (binding && Array.isArray(binding.rows)) ? binding.rows : null;
   // Explicit per-product proofs that are allowed to survive into repair: only alreadyPlanned
   // flags (explicit platform copy / settled hover tooltip) for the CURRENT batch's ids.
-  const duplicateIdsOf = rows => {
-    const batchIds = new Set((Array.isArray(rows) ? rows : []).map(r => r && String(r.productId)).filter(Boolean));
-    return [...new Set((Array.isArray(rows) ? rows : [])
-      .filter(r => r && r.alreadyPlanned === true && batchIds.has(String(r.productId)))
+  const rememberDuplicates = async rows => {
+    const ids = [...new Set((Array.isArray(rows) ? rows : [])
+      .filter(r => r?.productId && r.alreadyPlanned === true)
       .map(r => String(r.productId)))];
+    if (ids.length) {
+      for (const id of ids) publishedSet.add(id);
+      await saveProgress({alreadyPlannedIds:[...new Set([...(workingState.alreadyPlannedIds || []), ...ids])]});
+    }
+    return ids;
   };
   let provenDuplicateIds = [];
   let mainRows;
@@ -1375,7 +1405,7 @@ async function preparePlan(deps) {
     }
     mainRows = mergeSettledPanelEvidence(rr.rows, bindingRows);
   }
-  provenDuplicateIds = duplicateIdsOf(mainRows);
+  provenDuplicateIds = await rememberDuplicates(mainRows);
   hints = mergeCardHints(hints, mainRows.map(r => ({
     productId: r.productId, text: r.text || '', migrationWarning: r.migrationWarning,
     precheckRisk: r.precheckRisk || r.precheck, reviewFailed: r.reviewFailed,
@@ -1588,7 +1618,7 @@ async function preparePlan(deps) {
         bindingFailedIds = rebindExhausted && Array.isArray(rebound.failedIds)
           ? rebound.failedIds.map(String) : evaluateReadiness(replacementRows, effectiveCapacity).deficientIds;
         bindingRows = replacementRows;
-        provenDuplicateIds = duplicateIdsOf(mainRows);
+        provenDuplicateIds = await rememberDuplicates(mainRows);
         readiness = evaluateReadiness(mainRows, effectiveCapacity);
         emitReadiness(readiness, 'rebind-unbindable-exhausted', round + 1);
         finalRows = mainRows;
@@ -1603,6 +1633,7 @@ async function preparePlan(deps) {
     const rrAfter = await readRows();
     if (!rrAfter.ok) return { status: 'stopped', stage: 'stable-read', reason: 'after-rebind-' + rrAfter.reason, businessDate };
     mainRows = mergeSettledPanelEvidence(rrAfter.rows, bindingRows);
+    provenDuplicateIds = await rememberDuplicates(mainRows);
     hints = mergeCardHints(hints, mainRows.map(r => ({
       productId: r.productId, text: r.text || '', migrationWarning: r.migrationWarning,
       precheckRisk: r.precheckRisk || r.precheck, reviewFailed: r.reviewFailed,
@@ -1681,7 +1712,7 @@ async function preparePlan(deps) {
           hints,
           failedIds: bindingFailedIds,
           bindingRows: postRows,
-          provenDuplicateIds: duplicateIdsOf(postRows),
+          provenDuplicateIds: await rememberDuplicates(postRows),
           repairMode: 'remove-only-publish',
           requireNextPage: false,
           onProgress: saveProgress,
@@ -1717,7 +1748,7 @@ async function preparePlan(deps) {
         hints,
         failedIds: bindingFailedIds,
         bindingRows: postRows,
-        provenDuplicateIds: duplicateIdsOf(postRows),
+        provenDuplicateIds: await rememberDuplicates(postRows),
         repairMode: latePlan.mode,
         requireNextPage: latePlan.requireNextPage,
         onProgress: saveProgress,
@@ -1962,7 +1993,7 @@ module.exports = {
   MANUAL_UI_SOURCE, MANUAL_RUN_ORIGIN_RE,
   canonicalManualUiReceipt, manualUiReceiptHash, validateManualUiReceipt, buildManualUiPublicationFact,
   shanghaiDate, atomicWriteJson,
-  readPublishedSeed, loadPublishedStore, appendPublished, persistPublished,
+  readPublishedSeed, loadPublishedStore, appendPublished, persistPublished, selectionIdsForDay,
   newDayState, loadDayState, persistDayState,
   parseProductId, parseProductCard, mergeCardHints, selectFromPage,
   verifyCreationHeader, parseAccountDrawer, verifyAccountBinding, chooseAnchorProduct,

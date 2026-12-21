@@ -208,3 +208,75 @@ test('/api/shops/rediscover：monitor 缺方法 → ok:false；有方法 → 透
     assert.strictEqual(calls[0] && calls[0].force, true);
   });
 });
+
+test('第一家副本验证未结束时能扫下一家，旧结果不能覆盖新码', async () => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  let created = 0;
+  const refreshed = [];
+  await withServer(makeMonitor({
+    requestShopDiscovery: () => ({added:[]}),
+    refreshShopData: async name => { refreshed.push(name); return {ok:true}; },
+  }), async port => {
+    const start = () => httpReq(port,'POST','/api/shop/qr-login');
+    await start();
+    const saved = await waitForPhaseDone(port);
+    assert.equal(saved.shopName,'第一家');
+    assert.equal(saved.copyPending,true);
+    assert.equal(saved.qrDataUrl,null);
+    const next = jobOf(await start());
+    assert.equal(next.phase,'running');
+    assert.equal(next.qrDataUrl,FAKE_QR);
+    first.resolve();
+    const after = await httpReq(port,'GET','/api/shop/qr-login/status');
+    assert.equal(after.headers['cache-control'],'no-store');
+    assert.equal(jobOf(after).phase,'running');
+    assert.equal(jobOf(after).shopName,null);
+    second.resolve();
+    assert.equal((await waitForPhaseDone(port)).shopName,'第二家');
+    assert.deepEqual(refreshed,['第一家','第二家']);
+  }, {qrSessionFactory:()=> ++created === 1 ? {
+    qrDataUrl:FAKE_QR,
+    async start(saved){ saved({shopName:'第一家'}); await first.promise; return {shopName:'第一家',analysisCopy:{ok:true}}; },
+    async close(){},
+  } : fakeSession({gate:second.promise,qrDataUrl:FAKE_QR,result:{shopName:'第二家'}})});
+});
+
+test('换码仅替换当前待扫码会话，手机已确认时禁止覆盖',async()=>{
+  const gates = [Promise.withResolvers(),Promise.withResolvers()];
+  const sessions=[];
+  await withServer(makeMonitor({requestShopDiscovery:()=>({added:[]})}),async port=>{
+    const post=async replaceStartedAt=>JSON.parse((await httpReq(port,'POST','/api/shop/qr-login',{body:{replaceStartedAt}})).body);
+    const first=await post();
+    assert.equal((await post('stale')).ok,false);
+    const next=await post(first.job.startedAt);
+    assert.equal(next.ok,true);
+    assert.equal(sessions.length,2);
+    sessions[1].stage='saving';
+    assert.equal((await post(next.job.startedAt)).ok,false);
+    gates[1].resolve();
+    assert.equal((await waitForPhaseDone(port)).shopName,'门店2');
+  },{qrSessionFactory:()=>{
+    const i=sessions.length, gate=gates[i];
+    const s={...fakeSession({gate:gate.promise,result:{shopName:'门店'+(i+1)},qrDataUrl:FAKE_QR}),
+      stage:'ready',async close(){gate.resolve();}};
+    sessions.push(s);
+    return s;
+  }});
+});
+
+test('旧巡查占用店铺时只在空闲后补读，后续不轮询',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const calls=[];
+  const monitor=makeMonitor({
+    requestShopDiscovery:()=>({added:['测试店']}),
+    refreshShopData:async name=>{calls.push(name);return calls.length===1 ? {blocked:'shop_busy'} : {ok:true};}
+  });
+  await withServer(monitor,async port=>{
+    await httpReq(port,'POST','/api/shop/qr-login');
+    assert.deepEqual(calls,['测试店']);
+    t.mock.timers.tick(10000);
+    await Promise.resolve();
+    t.mock.timers.tick(60000);
+    assert.deepEqual(calls,['测试店','测试店']);
+  },{qrSessionFactory:()=>fakeSession({result:{shopName:'测试店'}})});
+});

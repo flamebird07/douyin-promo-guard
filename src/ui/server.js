@@ -36,18 +36,44 @@ function qrLoginJobView() {
   return {
     active: qrLoginJob.phase === 'running',
     phase: qrLoginJob.phase,
+    stage: qrLoginJob.session?.stage || null,
+    copyPending: !!qrLoginJob.copyPending,
     startedAt: qrLoginJob.startedAt,
     finishedAt: qrLoginJob.finishedAt || null,
     shopName: qrLoginJob.shopName || null,
     addedShops: qrLoginJob.addedShops || null,
+    analysisCopy: qrLoginJob.analysisCopy || null,
     discoveryHint: qrLoginJob.discoveryHint || null,
     reason: qrLoginJob.reason || null,
     // 最新二维码（data:image/png;base64,...；scrubDeep 不影响 base64 数据）
-    qrDataUrl: (qrLoginJob.session && qrLoginJob.session.qrDataUrl) || null,
+    qrDataUrl: qrLoginJob.phase === 'running' ? qrLoginJob.session?.qrDataUrl || null : null,
   };
 }
 
-function startWebQrLogin(monitor, factory) {
+// A poll that began before login may still be using the old session.
+// Coalesce busy refreshes per store. Only the read-only refresh is retried.
+const pendingLoginRefresh = new Map();
+async function refreshAfterLogin(monitor, name) {
+  const token = {};
+  pendingLoginRefresh.set(name, token);
+  try {
+    const deadline = Date.now() + 600000;
+    while (Date.now() < deadline && pendingLoginRefresh.get(name) === token) {
+      const result = await monitor.refreshShopData(name);
+      if (result?.blocked !== 'shop_busy') break;
+      await new Promise(resolve => setTimeout(resolve, 10000).unref());
+    }
+  } finally {
+    if (pendingLoginRefresh.get(name) === token) pendingLoginRefresh.delete(name);
+  }
+}
+
+function startWebQrLogin(monitor, factory, replaceStartedAt) {
+  if (replaceStartedAt && qrLoginJob?.phase === 'running' && qrLoginJob.startedAt === replaceStartedAt &&
+      qrLoginJob.session.stage === 'ready' && qrLoginJob.session.qrDataUrl) {
+    qrLoginJob.phase = 'cancelled';
+    qrLoginJob.session.close().catch(()=>{});
+  }
   if (qrLoginJob && qrLoginJob.phase === 'running') {
     return { ok: false, reason: '已有扫码登录会话进行中（扫码或 10 分钟超时后结束），请稍候', job: qrLoginJobView() };
   }
@@ -55,35 +81,45 @@ function startWebQrLogin(monitor, factory) {
   const job = { phase: 'running', session, startedAt: new Date().toISOString(), finishedAt: null, shopName: null, addedShops: null, discoveryHint: null, reason: null };
   qrLoginJob = job;
   const runId = ++qrLoginRunId.value;
-  (async () => {
+  function saved(r) {
+    if (runId !== qrLoginRunId.value || job.phase !== 'running') return;
+    job.shopName = (r && r.shopName) || null;
+    job.analysisCopy = r?.analysisCopy;
+    job.phase = 'success';
+    job.finishedAt = new Date().toISOString();
     try {
-      const r = await session.start(); // 阻塞至扫码成功并保存 Cookie
-      if (runId !== qrLoginRunId.value) return;
-      job.shopName = (r && r.shopName) || null;
-      job.phase = 'success';
-      job.finishedAt = new Date().toISOString();
-      try {
-        const disc = monitor.requestShopDiscovery({ force: true });
-        job.addedShops = (disc && Array.isArray(disc.added)) ? disc.added : null;
-        if (disc && Array.isArray(disc.scannedDirs) && disc.scannedDirs.length === 0) {
-          job.discoveryHint = '未扫描任何 Cookie 目录（login.cookieSourceDir 未配置且项目 cookies/ 不存在）——Cookie 文件已保存，但新店铺不会自动加入列表，请检查配置';
-        }
-        // 登录成功即自动拉取一次只读数据（2026-11-19）：与「立即更新」同一链路
-        // （零广告动作），新店入列后约 1–2 分钟数据自动出现，无需手动点更新。
-        const names = (job.addedShops && job.addedShops.length) ? job.addedShops : (job.shopName ? [job.shopName] : []);
-        for (const name of names) {
-          try { monitor.refreshShopData(String(name)).catch(() => {}); } catch (_) { /* 忽略单个店失败 */ }
-        }
-      } catch (e) {
-        job.discoveryHint = `自动发现新店失败（Cookie 已保存，可稍后点"扫描已有 Cookie"重试）: ${e.message}`;
+      const disc = monitor.requestShopDiscovery({ force: true });
+      job.addedShops = (disc && Array.isArray(disc.added)) ? disc.added : null;
+      if (disc && Array.isArray(disc.scannedDirs) && disc.scannedDirs.length === 0) {
+        job.discoveryHint = '未扫描任何 Cookie 目录（login.cookieSourceDir 未配置且项目 cookies/ 不存在）——Cookie 文件已保存，但新店铺不会自动加入列表，请检查配置';
+      }
+      // 登录成功即自动拉取一次只读数据（2026-11-19）：与「立即更新」同一链路
+      // （零广告动作），新店入列后约 1–2 分钟数据自动出现，无需手动点更新。
+      const names = new Set([...(job.addedShops || []), job.shopName].filter(Boolean));
+      for (const name of names) {
+        try { refreshAfterLogin(monitor, String(name)).catch(() => {}); } catch (_) { /* 忽略单个店失败 */ }
       }
     } catch (e) {
-      if (runId !== qrLoginRunId.value) return;
+      job.discoveryHint = `自动发现新店失败（Cookie 已保存，可稍后点"扫描已有 Cookie"重试）: ${e.message}`;
+    }
+  }
+  (async () => {
+    try {
+      const result = await session.start(local => {
+        job.copyPending = true;
+        saved(local);
+      });
+      saved(result);
+      job.analysisCopy = result?.analysisCopy;
+    } catch (e) {
+      if (runId !== qrLoginRunId.value || job.phase === 'success') return;
       job.phase = 'failed';
       job.finishedAt = new Date().toISOString();
       job.reason = e.message || String(e);
     } finally {
+      job.copyPending = false;
       await session.close().catch(() => {});
+      job.session = null;
     }
   })();
   return { ok: true, started: true, job: qrLoginJobView() };
@@ -139,7 +175,7 @@ const HTML = `<!DOCTYPE html>
 <div class="toolbar">
   <button id="btn-start" class="primary">开始监控</button>
   <button id="btn-stop" class="danger">停止监控</button>
-  <button id="btn-qrlogin" title="弹出本机浏览器，用抖音 App 扫码登录抖店；每扫一次登录一家店，Cookie 自动保存并把店铺加入列表">扫码登录店铺</button>
+  <button id="btn-qrlogin" title="用抖店 App 扫码，登录成功后可继续下一家">扫码登录店铺</button>
   <button id="btn-rediscover" class="ghost" title="重新扫描 Cookie 目录（项目 cookies/ 与 login.cookieSourceDir），把已有 Cookie 文件补录为店铺">扫描已有 Cookie</button>
   <span class="muted">批量作用于下方全部未删除店铺的超额巡查；<b>不影响</b>独立的每日 <span id="firstCheck"></span> 首查开启任务 · 立即更新只读，不触发广告开关 · 推广广告控制仅抖店</span>
 </div>
@@ -182,7 +218,7 @@ const HTML = `<!DOCTYPE html>
       <div id="qr-loading" class="muted" style="width:220px; height:220px; line-height:220px; margin:0 auto; border:1px dashed #ccc; border-radius:6px; font-size:13px;">正在获取二维码…</div>
     </div>
     <div id="qr-body" class="muted" style="min-height:40px; font-size:13px; line-height:1.6; text-align:center;">打开手机「抖店App」扫上方二维码；二维码过期会自动刷新。</div>
-    <div style="text-align:right; margin-top:10px;"><button id="qr-close" class="ghost">关闭</button></div>
+    <div style="text-align:right; margin-top:10px;"><button id="qr-next" style="display:none">扫码登录下一家</button> <button id="qr-close" class="ghost">关闭</button></div>
   </div>
 </div>
 
@@ -699,67 +735,79 @@ function showQrImage(dataUrl) {
   var img = document.getElementById('qr-img');
   var loading = document.getElementById('qr-loading');
   if (dataUrl) {
-    img.src = dataUrl;
+    if (img.src !== dataUrl) img.src = dataUrl;
     img.style.display = 'inline-block';
     loading.style.display = 'none';
   } else {
+    img.removeAttribute('src');
     img.style.display = 'none';
     loading.style.display = 'block';
   }
 }
-var qrPollTimer = null;
+var qrEpoch = 0, qrTimer = null, qrCurrent = null;
+var qrNext = document.getElementById('qr-next');
 function stopQrPoll() {
-  if (qrPollTimer) { clearInterval(qrPollTimer); qrPollTimer = null; }
+  qrEpoch++;
+  clearTimeout(qrTimer);
 }
-function startQrPoll() {
+function renderQr(j) {
+  qrCurrent = j;
+  var running = j.phase === 'running';
+  showQrImage(running ? j.qrDataUrl : null);
+  var loading = document.getElementById('qr-loading');
+  loading.style.display = running && !j.qrDataUrl ? 'block' : 'none';
+  loading.textContent = j.stage === 'saving' ? '正在保存登录信息…' :
+    j.stage === 'confirming' ? '请在手机上确认登录' : '正在获取二维码…';
+  qrNext.style.display = !running || (j.qrDataUrl && j.stage === 'ready') ? 'inline-block' : 'none';
+  qrNext.textContent = running ? '换一张二维码' : j.phase === 'success' ? '扫码登录下一家' : '重新扫码';
+  if (running) {
+    setQrBody(j.qrDataUrl ? '用手机「抖店 App」扫码，二维码过期后会自动更新。' : '请稍候，登录成功后可继续扫码登录下一家。');
+  } else if (j.phase === 'success') {
+    var copy = j.copyPending ? '商品分析登录验证在后台继续，不影响下一家扫码。' :
+      j.analysisCopy ? (j.analysisCopy.ok ? '商品分析登录已同步。' : '商品分析未同步，' + esc(j.analysisCopy.reason)) : '';
+    setQrBody('<span class="ok">✔ 登录成功 · ' + esc(j.shopName || '未知店铺') + '</span><br>'
+      + (j.addedShops && j.addedShops.length ? '已加入列表 · ' + esc(j.addedShops.join('、')) + '<br>' : '')
+      + '店铺数据将在后台刷新。' + copy
+      + (j.discoveryHint ? '<br><span class="bad">' + esc(j.discoveryHint) + '</span>' : ''));
+  } else {
+    setQrBody('<span class="bad">' + esc(j.reason || '请重新扫码') + '</span>');
+  }
+}
+async function openQr(replace) {
+  var prior = qrCurrent;
   stopQrPoll();
-  qrPollTimer = setInterval(async function() {
-    if (document.getElementById('qr-mask').style.display !== 'block') return;
+  var epoch = qrEpoch;
+  document.getElementById('qr-mask').style.display = 'block';
+  renderQr({phase:'running'});
+  var successShown = false;
+  async function poll(start) {
     try {
-      var r = await api('/api/shop/qr-login/status');
+      var r = start ? await api('/api/shop/qr-login','POST',replace && prior ? {replaceStartedAt:prior.startedAt} : {})
+        : await api('/api/shop/qr-login/status');
+      if (epoch !== qrEpoch) return;
       var j = r && r.job;
-      if (!j || j.phase === 'idle') return;
-      if (j.phase === 'running') {
-        showQrImage(j.qrDataUrl);
-        setQrBody('打开手机「<b>抖店App</b>」扫上方二维码登录（10 分钟超时；二维码过期自动刷新）。'
-          + '多店铺请逐店重复扫码；同名店铺重复扫会刷新其 Cookie。');
-      } else if (j.phase === 'success') {
-        showQrImage(null);
-        var extra = (j.addedShops && j.addedShops.length)
-          ? '已自动加入店铺列表：<b>' + esc(j.addedShops.join('、')) + '</b>'
-          : '该店铺已在列表中（同名店铺已刷新 Cookie）';
-        setQrBody('<span class="ok">✔ 登录成功：' + esc(j.shopName || '未知店铺') + '</span><br>' + extra
-          + '<br>正在自动拉取店铺数据（广告费/订单，约 1–2 分钟），完成后列表自动更新。'
-          + '<br>可以继续点「扫码登录店铺」登录下一家店。'
-          + (j.discoveryHint ? '<br><span class="bad">' + esc(j.discoveryHint) + '</span>' : ''));
-        stopQrPoll();
-        refresh();
-      } else if (j.phase === 'failed') {
-        showQrImage(null);
-        setQrBody('<span class="bad">✘ 登录失败：</span>' + esc(j.reason || '未知')
-          + (j.discoveryHint ? '<br>' + esc(j.discoveryHint) : ''));
-        stopQrPoll();
+      if (!j) throw Error('无法连接扫码服务');
+      renderQr(j);
+      if (j.phase === 'success' && !successShown) { successShown = true; refresh(); }
+      if (j.active || j.copyPending) {
+        qrTimer = setTimeout(function(){poll(false);}, !j.qrDataUrl && j.active ? 300 : 900);
       }
-    } catch (e) { /* 单次轮询失败忽略，下轮重试 */ }
-  }, 2000);
+    } catch (e) {
+      if (epoch !== qrEpoch) return;
+      if (start) renderQr({phase:'failed',reason:'扫码服务未连接，请重试'});
+      else qrTimer = setTimeout(function(){poll(false);},1200);
+    }
+  }
+  await poll(true);
 }
 document.getElementById('qr-close').onclick = function() {
-  document.getElementById('qr-mask').style.display = 'none';
   stopQrPoll();
+  document.getElementById('qr-mask').style.display = 'none';
+  showQrImage(null);
+  qrCurrent = null;
 };
-document.getElementById('btn-qrlogin').onclick = async function() {
-  var r = await api('/api/shop/qr-login', 'POST');
-  document.getElementById('qr-mask').style.display = 'block';
-  if (r && r.ok) {
-    showQrImage(null);
-    setQrBody('正在打开抖店登录页获取二维码…');
-    startQrPoll();
-  } else {
-    showQrImage(null);
-    setQrBody('<span class="bad">' + esc((r && r.reason) || '启动失败') + '</span>');
-    if (r && r.job && r.job.active) startQrPoll(); // 已有会话进行中 → 展示其实时状态
-  }
-};
+qrNext.onclick = function() { openQr(qrCurrent && qrCurrent.phase === 'running'); };
+document.getElementById('btn-qrlogin').onclick = function() { openQr(false); };
 document.getElementById('btn-rediscover').onclick = async function() {
   var r = await api('/api/shops/rediscover', 'POST');
   if (r && r.ok) {
@@ -903,8 +951,10 @@ function createUiServer(monitor, port, opts) {
     const sendJson = (code, obj) => send(code, JSON.stringify(scrubDeep(obj)));
     const url = (req.url || '').split('?')[0];
 
+    if (url.startsWith('/api/shop/qr-login')) res.setHeader('Cache-Control', 'no-store');
     if (url === '/api/shop/qr-login' && req.method === 'POST') {
-      return sendJson(200, startWebQrLogin(monitor, qrSessionFactory));
+      const body = await readBody(req);
+      return sendJson(200, startWebQrLogin(monitor, qrSessionFactory, body?.replaceStartedAt));
     }
     if (url === '/api/shop/qr-login/status' && req.method === 'GET') {
       return sendJson(200, { ok: true, job: qrLoginJobView() });

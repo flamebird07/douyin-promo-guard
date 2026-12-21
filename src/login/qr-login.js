@@ -5,8 +5,7 @@
  *
  * 复用电商助手 bill-manager/login-shop.js 的已验证逻辑：
  * Edge + Playwright 打开抖店首页 -> 等待抖音 App 扫码（URL 变为 /ffa/mshop/homepage）->
- * 保存 context.cookies()。区别：Cookie 保存到【本项目】cookies/ 目录，
- * 不写入电商助手；登录成功后打印 SHOP_NAME 供界面录入配置。
+ * 登录写入本项目 cookies/。已验证可复用的扫码登录还会保存一份独立副本到抖店商品分析。
  *
  * 运行：node src/index.js login
  * 注意：需要人工扫码；已登录的浏览器会直接复用其登录态导出 Cookie。
@@ -17,10 +16,12 @@ const path = require('path');
 const { chromium } = require('playwright');
 const log = require('../lib/log');
 const { launchExecutableOption } = require('./browser-launch'); // MAC-1：edgePath 可选解析
+const { atomicWriteSerialized, finalPreservesCandidateAuth, fingerprintFile, validateCookieSet } = require('./cookie-writeback');
 
 // 项目根 cookies/（2026-11-19 修正：原先误指 src/cookies/，自动发现扫描的是根目录，
 // 导致 CLI/网页扫码登录的 Cookie 永远不会被店铺发现机制看到）。
 const PROJECT_COOKIES_DIR = path.join(__dirname, '..', '..', 'cookies');
+const ANALYSIS_ROOT = path.resolve(__dirname, '..', '..', '..', '..', 'douyin-shop-analysis');
 const LOGIN_URL = 'https://fxg.jinritemai.com/ffa/mshop/homepage/index';
 const LOGGED_IN_URL_PART = 'fxg.jinritemai.com/ffa/mshop/homepage';
 
@@ -76,6 +77,62 @@ async function detectShopName(page) {
   });
 }
 
+async function saveQrLogin({ browser, context, page, viewport, identity, onLocalSaved }) {
+  const detectedName = identity || await detectShopName(page);
+  const shopName = detectedName || '未知店铺';
+  const safeName = shopName.replace(/[\\/:*?"<>|]/g, '_');
+  const cookiePath = path.join(PROJECT_COOKIES_DIR, `${safeName}.json`);
+  const initial = fs.lstatSync(cookiePath, { throwIfNoEntry: false });
+  if (initial && (!initial.isFile() || initial.nlink !== 1)) throw new Error('店铺 Cookie 不是独立文件');
+  const baseline = fingerprintFile(cookiePath);
+  let cookies = await context.cookies();
+  function saveLocal() {
+    const validation = validateCookieSet(cookies);
+    if (!validation.ok) throw new Error('店铺 Cookie 无效，未保存文件');
+    const existing = fs.lstatSync(cookiePath, { throwIfNoEntry: false });
+    if (existing && (!existing.isFile() || existing.nlink !== 1)) throw new Error('店铺 Cookie 不是独立文件');
+    if (!baseline.exists && existing) throw new Error('店铺 Cookie 已由另一次登录更新');
+    const local = atomicWriteSerialized(cookiePath, JSON.stringify(cookies, null, 2), baseline.sha256);
+    if (!local.ok) throw new Error(local.conflict ? '店铺 Cookie 已由其他进程更新' : '无法保存本项目的店铺 Cookie');
+    log.info(`SHOP_NAME:${safeName}`);
+    log.info(`Cookie 已保存: ${cookiePath}`);
+  }
+  // The web console may accept the next store once this store is durable.
+  // Peer verification uses an isolated context and never writes back locally.
+  if (onLocalSaved) {
+    saveLocal();
+    onLocalSaved({shopName: safeName, cookiePath});
+  }
+  let analysisCopy = { ok: false, reason: '未确认店铺身份' };
+  let prepared;
+  if (detectedName) {
+    try {
+      const { prepareLoginCookieCopy, verifyShopLogin } = require(path.join(ANALYSIS_ROOT, 'shop-cookie-sharing.js'));
+      prepared = prepareLoginCookieCopy(ANALYSIS_ROOT, PROJECT_COOKIES_DIR, detectedName);
+      if (!prepared.ok) {
+        analysisCopy = prepared;
+      } else {
+        const verified = await verifyShopLogin({ browser, context, shopName: detectedName, viewport });
+        if (verified.ok && validateCookieSet(verified.cookies).ok && finalPreservesCandidateAuth(verified.cookies, cookies).ok) cookies = verified.cookies;
+        else {
+          analysisCopy = { ok: false, reason: '新会话未通过同店复用校验' };
+          prepared = undefined;
+        }
+      }
+    } catch {
+      prepared = undefined;
+      analysisCopy = { ok: false, reason: '无法使用抖店商品分析的 Cookie 共享入口' };
+    }
+  }
+
+  if (!onLocalSaved) saveLocal();
+  if (prepared?.ok) analysisCopy = prepared.save(cookies);
+  if (analysisCopy.ok) log.info('已保存抖店商品分析的 Cookie 副本');
+  else log.warn('抖店商品分析的 Cookie 副本未保存：' + analysisCopy.reason);
+
+  return { shopName: safeName, cookiePath, analysisCopy };
+}
+
 async function runQrLogin(loginCfg) {
   if (!fs.existsSync(PROJECT_COOKIES_DIR)) fs.mkdirSync(PROJECT_COOKIES_DIR, { recursive: true });
   log.info('启动浏览器，准备扫码登录（Cookie 将保存到本项目 cookies/）');
@@ -84,7 +141,8 @@ async function runQrLogin(loginCfg) {
     ...launchExecutableOption(loginCfg),
     args: ['--start-maximized', '--window-size=1920,1080'],
   });
-  const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
+  const viewport = { width: 1920, height: 1080 };
+  const context = await browser.newContext({ viewport });
   const page = await context.newPage();
 
   try {
@@ -106,143 +164,130 @@ async function runQrLogin(loginCfg) {
     }
     await sleep(5000);
 
-    const shopName = (await detectShopName(page)) || '未知店铺';
-    const safeName = shopName.replace(/[\\/:*?"<>|]/g, '_');
-    const cookiePath = path.join(PROJECT_COOKIES_DIR, `${safeName}.json`);
-    const cookies = await context.cookies();
-    // 只输出元信息，不输出 Cookie 内容
-    log.info(`店铺名称: ${shopName}，Cookie 条数: ${cookies.length}`);
-    fs.writeFileSync(cookiePath, JSON.stringify(cookies, null, 2));
-    log.info(`SHOP_NAME:${safeName}`);
-    log.info(`Cookie 已保存: ${cookiePath}`);
-    return { shopName: safeName, cookiePath };
+    return await saveQrLogin({ browser, context, page, viewport });
   } finally {
     await browser.close().catch(() => {});
   }
 }
 
-/**
- * 网页内嵌扫码会话（2026-11-17）：供控制台 UI 直接展示抖店登录二维码。
- *
- * 无头打开抖店登录页（不弹窗）→ 点击卡片右上角切换图标进入「扫码登录」视图 →
- * 每 1.5s 截取登录卡片内的二维码（页面二维码过期会自动换新，截屏保持网页显示最新码；
- * 排除页面底部 136px 的 App 下载码：卡片码 140–320px 且 y<600）→ 等待扫码登录成功
- * （URL 进入 /ffa/mshop/homepage，10 分钟超时）→ 检测店铺名 + 保存 Cookie
- * （与 runQrLogin 同目录同命名，随后由调用方触发 Cookie 自动发现建店）。
- * 用法：const s = new WebQrLoginSession(loginCfg); const r = await s.start(); await s.close();
- * 期间 s.qrDataUrl 持续更新为最新二维码 dataURL，供网页 <img> 展示。
- */
+// The login route can briefly be the homepage before the anonymous redirect.
+// Require visible shop identity before accepting a login, even on a fresh page.
+async function readLoginView(page) {
+  return page.evaluate(() => {
+    const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+    if (location.origin !== 'https://fxg.jinritemai.com') return {stage:'loading'};
+    if (location.pathname.startsWith('/ffa/mshop/homepage')) {
+      if ([...document.querySelectorAll('.login-switcher--cell, .login-code')].some(visible)) return {stage:'loading'};
+      for (const el of document.querySelectorAll('[class*="userName"],[class*="shopName"]')) {
+        if (!visible(el)) continue;
+        const name = [...el.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent.trim()).join('').trim();
+        if (name.length >= 2 && name.length <= 30) return {stage:'saving', name};
+      }
+      return {stage:'loading'};
+    }
+    const cards = [...document.querySelectorAll('.login-code, [class*="qrcode"]')];
+    const card = cards.find(el => {
+      const r = el.getBoundingClientRect();
+      return visible(el) && r.width >= 140 && r.width <= 320 && r.height >= 140 && r.top < 600;
+    });
+    if (card) {
+      if (/过期|失效/.test(card.innerText)) return {stage:'expired'};
+      if (/已扫码|扫码成功|请在手机|等待确认/.test(card.innerText)) return {stage:'confirming'};
+      // The QR is a CSS background. The only <img> may be the app logo.
+      for (const selector of ['.account-center-qrcode-image-container','img','canvas']) {
+        const target = card.querySelector(selector);
+        if (!target || !visible(target) || target.offsetWidth < 140 || target.offsetHeight < 140) continue;
+        if (selector === 'img' && (!target.complete || target.naturalWidth < 100)) continue;
+        if (selector.startsWith('.')) {
+          const content = target.querySelector('.account-center-image-content') || target;
+          if (getComputedStyle(content).backgroundImage === 'none') continue;
+        }
+        return {stage:'ready', selector, index:[...document.querySelectorAll(selector)].indexOf(target)};
+      }
+      return {stage:'loading'};
+    }
+    return {stage:[...document.querySelectorAll('.login-switcher--cell')].some(visible) ? 'switch' : 'loading'};
+  });
+}
+
 class WebQrLoginSession {
   constructor(loginCfg) {
     this.loginCfg = loginCfg || {};
     this.qrDataUrl = null;
+    this.stage = 'loading';
     this.stopped = false;
-    this.browser = null;
-    this._qrLoopPromise = null;
   }
 
-  /** 阻塞直到扫码登录成功并保存 Cookie；返回 { shopName, cookiePath }（失败抛错）。 */
-  async start() {
-    if (!fs.existsSync(PROJECT_COOKIES_DIR)) fs.mkdirSync(PROJECT_COOKIES_DIR, { recursive: true });
-    log.info('启动无头浏览器获取抖店登录二维码（网页内嵌展示）');
-    this.browser = await chromium.launch({
-      headless: true,
-      ...launchExecutableOption(this.loginCfg),
-    });
-    this.context = await this.browser.newContext({ viewport: { width: 1440, height: 900 } });
-    this.page = await this.context.newPage();
+  async start(onLocalSaved) {
+    const started = Date.now();
+    const viewport = { width: 1440, height: 900 };
     try {
-      await this.page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 120000 });
-      await sleep(5000);
-      const loggedIn = this.page.url().includes(LOGGED_IN_URL_PART);
-      if (!loggedIn) {
-        await this._switchToQrView();
-        this._qrLoopPromise = this._maintainQrLoop();
-        log.info('等待抖店App扫码登录（10 分钟超时；二维码过期自动刷新）...');
-        // 用 URL 轮询判登录（不用 waitForFunction：过期刷新会 reload 页面，轮询对其稳健）
-        const deadline = Date.now() + 600000;
-        while (Date.now() < deadline && !this.stopped) {
-          if (this.page.url().includes(LOGGED_IN_URL_PART)) { log.info('登录成功'); break; }
-          await sleep(2000);
-        }
-        if (!this.page.url().includes(LOGGED_IN_URL_PART)) {
-          throw new Error('扫码超时（10 分钟未登录），请重新点击「扫码登录店铺」');
-        }
-      } else {
-        log.info('已检测到登录状态');
-      }
-      await sleep(5000);
-      const shopName = (await detectShopName(this.page)) || '未知店铺';
-      const safeName = shopName.replace(/[\\/:*?"<>|]/g, '_');
-      const cookiePath = path.join(PROJECT_COOKIES_DIR, `${safeName}.json`);
-      const cookies = await this.context.cookies();
-      // 只输出元信息，不输出 Cookie 内容
-      log.info(`店铺名称: ${shopName}，Cookie 条数: ${cookies.length}`);
-      fs.writeFileSync(cookiePath, JSON.stringify(cookies, null, 2));
-      log.info(`SHOP_NAME:${safeName}`);
-      log.info(`Cookie 已保存: ${cookiePath}`);
-      return { shopName: safeName, cookiePath };
+      this.browser = await chromium.launch({headless:true, ...launchExecutableOption(this.loginCfg)});
+      if (this.stopped) throw new Error('扫码已取消');
+      this.context = await this.browser.newContext({viewport});
+      this.page = await this.context.newPage();
+      await this.page.goto(LOGIN_URL, {waitUntil:'commit', timeout:30000});
+      const name = await this.waitForLogin(started);
+      if (this.stopped) throw new Error('扫码已取消');
+      fs.mkdirSync(PROJECT_COOKIES_DIR, {recursive:true});
+      return await saveQrLogin({browser:this.browser,context:this.context,page:this.page,viewport,identity:name,onLocalSaved});
     } finally {
       await this.close();
     }
   }
 
-  /** 切到「扫码登录」视图；若卡片内二维码已可见则不点（fresh 会话默认手机号视图）。 */
-  async _switchToQrView() {
-    let qr = await this._findCardQrLocator();
-    if (qr) return;
-    const toggle = this.page.locator('.login-switcher--cell').first();
-    if ((await toggle.count()) > 0) {
-      await toggle.click();
-      await sleep(4000);
-      qr = await this._findCardQrLocator();
-    }
-    if (!qr) throw new Error('未找到扫码登录二维码（登录页结构可能变化，可改用 npm run login 弹出浏览器扫码）');
-  }
-
-  /** 登录卡片内的二维码元素；排除页面底部 136px 的 App 下载码（卡片码 140–320px 且 y<600）。 */
-  async _findCardQrLocator() {
-    const cands = this.page.locator('[class*="qrcode"]');
-    const n = await cands.count();
-    for (let i = 0; i < n; i++) {
-      const el = cands.nth(i);
-      const box = await el.boundingBox();
-      if (box && box.width >= 140 && box.width <= 320 && box.height >= 140 && box.y < 600) return el;
-    }
-    return null;
-  }
-
-  /**
-   * 二维码维持循环：1.5s 截一张最新码给网页展示；检测到「二维码已过期」覆盖层时
-   * 自动 reload 登录页并重新切到扫码视图（配合 URL 轮询判登录，重载不影响等待）。
-   */
-  async _maintainQrLoop() {
-    while (!this.stopped) {
-      try {
-        const expired = await this.page.evaluate(() => {
-          const el = document.querySelector('[class*="qrcode"]');
-          return el ? /过期/.test(el.innerText || '') : false;
-        }).catch(() => false);
-        if (expired) {
-          log.info('登录二维码已过期，自动刷新页面重取');
-          await this.page.reload({ waitUntil: 'domcontentloaded' });
-          await sleep(4000);
-          await this._switchToQrView();
-          continue;
+  async waitForLogin(started) {
+    let switched = false, lastName, lastShot = 0, waitingSince = Date.now(), refreshes = 0;
+    while (!this.stopped && Date.now() - started < 600000) {
+      const view = await readLoginView(this.page).catch(err => {
+        if (/context was destroyed|navigation/i.test(err.message)) return {stage:'loading'};
+        throw err;
+      });
+      if (this.stopped) break;
+      this.stage = view.stage;
+      if (view.stage !== 'ready') this.qrDataUrl = null;
+      if (view.stage === 'saving' && lastName === view.name) return view.name;
+      lastName = view.name;
+      if (view.stage === 'switch' && !switched) {
+        await this.page.locator('.login-switcher--cell:visible').first().click({timeout:5000});
+        switched = true;
+      } else if (view.stage === 'expired') {
+        if (++refreshes > 10) throw new Error('二维码多次过期，请重新获取');
+        await this.page.reload({waitUntil:'commit', timeout:30000});
+        switched = false;
+        waitingSince = Date.now();
+      } else if (view.stage === 'confirming') {
+        waitingSince = Date.now();
+      } else if (view.stage === 'ready') {
+        if (!this.qrDataUrl || Date.now()-lastShot >= 1500) {
+          const el = this.page.locator(view.selector).nth(view.index);
+          const shot = await el.screenshot({timeout:2000}).catch(()=>null);
+          if (shot && !this.stopped) {
+            if (!lastShot) log.info('抖店扫码二维码已就绪，耗时 ' + (Date.now()-started) + 'ms');
+            this.qrDataUrl = 'data:image/png;base64,' + shot.toString('base64');
+            lastShot = Date.now();
+            waitingSince = lastShot;
+          } else {
+            this.qrDataUrl = null;
+          }
         }
-        const el = await this._findCardQrLocator();
-        if (el) {
-          const shot = await el.screenshot();
-          this.qrDataUrl = `data:image/png;base64,${shot.toString('base64')}`;
-        }
-      } catch (e) { /* 二维码暂时不可截（切换动画/已登录）忽略 */ }
-      await sleep(1500);
+      }
+      if (Date.now()-waitingSince > 45000) {
+        throw new Error('登录页面等待超时，请重新获取二维码');
+      }
+      await sleep(this.qrDataUrl || lastName ? 400 : 150);
     }
+    throw new Error(this.stopped ? '扫码已取消' : '扫码超时，请重新获取二维码');
   }
 
   async close() {
     this.stopped = true;
-    if (this.browser) await this.browser.close().catch(() => {});
+    this.qrDataUrl = null;
+    if (this.browser) {
+      const browser = this.browser;
+      this.browser = null;
+      await browser.close().catch(()=>{});
+    }
   }
 }
 

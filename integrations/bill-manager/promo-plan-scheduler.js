@@ -391,6 +391,18 @@ function strictSchedulerReleaseProof(p) {
     && (p.entryStatus === 'in-progress' || p.entryStatus === 'unknown')) {
     return strictLocalPreparationClosureProof(p);
   }
+  if (p.entryProvenanceMethod === 'prior-day-readback-closed') {
+    const pub = p.publicationProof;
+    return p.recStatus === 'unknown' && p.entryStatus === 'unknown' && p.planNumber === 1
+      && Number.isFinite(Date.parse(p.entryAt)) && shanghaiParts(Date.parse(p.entryAt)).date === p.businessDate
+      && /^\d{6,24}$/.test(String(p.accountId || ''))
+      && /^[0-9a-f]{64}$/.test(String(p.sourceHash || ''))
+      && strictNoPublicationProof(pub) && pub.businessDate === p.businessDate
+      && pub.planNumber === 1 && pub.accountId === p.accountId
+      && /^\d{4}-\d{2}-\d{2}$/.test(String(p.priorReadbackDate || ''))
+      && p.priorReadbackDate < p.businessDate
+      && pub.priorDayClosure?.sourceBusinessDate === p.priorReadbackDate;
+  }
   const releaseShape = ((p.recStatus === 'failed' || p.recStatus === 'blocked')
       && (p.entryStatus === 'failed' || p.entryStatus === 'preparation-stopped'))
     // S56：failed-permanent 仅当被释放条目恰为 preparation-stopped（已证明零发布）才可释放。
@@ -444,6 +456,7 @@ function applySchedulerReleaseToRecord(rec, proof, nowMs, plansPerShopPerDay) {
   // 记录错误恰为未决终态标记、条目没有任何 CID/planId/manifest/nonce/frozen 消费痕迹、
   // 记录本身也无确认痕迹，且证明的份号/（在途时）startedAt 与本条目逐字一致。
   const localPreparation = proof.recStatus === 'unknown' && proof.entryProvenanceMethod === 'local-preparation-closed';
+  const priorReadbackGate = proof.entryProvenanceMethod === 'prior-day-readback-closed';
   const recoveryGateStop = localPreparation && proof.entryStatus === 'unknown' && e.reason === 'read-only-recovery-required';
   if (localPreparation) {
     if (proof.entryStatus !== 'in-progress' && proof.entryStatus !== 'unknown') return { changed: false, rec };
@@ -473,7 +486,13 @@ function applySchedulerReleaseToRecord(rec, proof, nowMs, plansPerShopPerDay) {
   // S126：精确 legacy pre-initial policy-cancel unknown 的锁内逐字复验。除上面的记录/条目/
   // 原因 hash 外，还要求：唯一第 1 条、plans=0、rec.error 与条目原因一致、条目/记录无任何
   // CID/planId/manifest/nonce/frozen 痕迹，且证明携带的独立源状态原因 hash 与条目原因相等。
-  if (proof.recStatus === 'unknown' && !localPreparation) {
+  if (priorReadbackGate) {
+    if (Object.keys(rec.entries).join(',') !== '1' || rec.plans !== 0 || e.planNumber !== 1
+      || e.reason !== 'read-only-recovery-required' || rec.error !== 'unknown:' + e.reason
+      || e.at !== proof.entryAt || e.runId != null || e.startedAt != null
+      || [e, rec].some(x => ['confirmationId', 'planId', 'manifestHash', 'nonce', 'frozen']
+        .some(k => x[k] != null))) return { changed: false, rec };
+  } else if (proof.recStatus === 'unknown' && !localPreparation) {
     if (proof.entryStatus !== 'unknown' || proof.entryProvenanceMethod !== 'pre-initial-policy-cancel') return { changed: false, rec };
     if (Number(proof.planNumber) !== 1) return { changed: false, rec };
     if (Number(rec.plans) !== 0) return { changed: false, rec };
@@ -519,7 +538,8 @@ function applySchedulerReleaseToRecord(rec, proof, nowMs, plansPerShopPerDay) {
       entryProvenanceMethod: proof.entryProvenanceMethod || null,
       preparationRunId: localPreparation ? String(proof.preparationClosureProof.runId) : null,
       zeroConsumptionProof: localPreparation ? proof.preparationClosureProof.zeroConsumptionProof : null,
-      sourceHash: localPreparation ? String(proof.preparationClosureProof.sourceHash) : null,
+      sourceHash: localPreparation ? String(proof.preparationClosureProof.sourceHash) : (priorReadbackGate ? proof.sourceHash : null),
+      ...(priorReadbackGate ? { priorReadbackDate: proof.priorReadbackDate } : {}),
     },
   };
   rec.retry = { attempts: 0, lastAt: atIso, nextAt: atIso };
@@ -539,6 +559,10 @@ function applySchedulerReleaseToRecord(rec, proof, nowMs, plansPerShopPerDay) {
       closedAt: atIso, recoveredBy: 'local-preparation-recovery',
     };
     rec.error = 'local-preparation-recovered:' + String(proof.preparationClosureProof.reason || 'preparation-closed');
+  }
+  if (priorReadbackGate) {
+    rec.entries[key] = { planNumber: 1, status: 'unsubmitted', at: atIso, retryable: true, reason: e.reason };
+    rec.error = null;
   }
   rec.status = 'unsubmitted';
   rec.lastAt = atIso;
@@ -1144,6 +1168,10 @@ function createScheduler(opts = {}) {
    */
   function releaseProvenRemainder(proof) {
     if (!strictSchedulerReleaseProof(proof)) return { ok: false, released: false, reason: 'release-proof-not-strict' };
+    const priorReadbackGate = proof.entryProvenanceMethod === 'prior-day-readback-closed';
+    if (priorReadbackGate && !verifyReleaseSourceProof) {
+      return { ok: false, released: false, reason: 'release-source-verifier-required' };
+    }
     const lock = acquireProcessLock(lockFile, nowMs, lockStaleMs);
     if (!lock.held) return { ok: false, released: false, reason: 'release-locked-by-other-process', busy: !!lock.busy, error: lock.error || null };
     try {
@@ -1164,6 +1192,10 @@ function createScheduler(opts = {}) {
         if (!fresh) return { ok: false, released: false, reason: 'release-source-not-fresh' };
       }
       const hit = (listShops() || []).find((s) => s && String(s.id != null ? s.id : s.name) === shopId);
+      if (priorReadbackGate && (!hit || hit.deleted === true || shanghai().date !== date
+        || (hit.accountId && String(hit.accountId) !== proof.accountId))) {
+        return { ok: false, released: false, reason: 'release-shop-or-date-changed' };
+      }
       const limit = resolveShopPlansPerDay(hit || { id: shopId }, cfg.plansPerShopPerDay);
       const mapped = applySchedulerReleaseToRecord(rec, proof, nowMs(), limit);
       if (!mapped.changed) return { ok: false, released: false, reason: 'release-binding-mismatch' };

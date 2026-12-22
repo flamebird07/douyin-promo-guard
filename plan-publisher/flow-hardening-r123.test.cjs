@@ -464,7 +464,7 @@ test('R123 the real bind driver attaches verifiable rows and failedIds on failur
 });
 
 // ── 9. management readback: bounded refresh, exact match, new id ────────────
-function mgmtDriver({ rowsBefore, rowsAfter, identity = wf.BUSINESS.accountId, reloads = 0 }) {
+function mgmtDriver({ rowsBefore, rowsAfter, createPlanController, waitForCountSync, identity = wf.BUSINESS.accountId, reloads = 0 }) {
   let reads = 0, gotoCount = 0, reloadCount = 0, tabCount = 0;
   const managerPage = {
     goto: async () => { gotoCount++; },
@@ -480,7 +480,7 @@ function mgmtDriver({ rowsBefore, rowsAfter, identity = wf.BUSINESS.accountId, r
     page: null, managerPage, context: {}, dayState: {}, persist: async () => {}, publishedIds: new Set(),
     attemptedSet: new Set(), hints: {}, accountId: wf.BUSINESS.accountId, opened: {}, projectRoot: __dirname, planNumber: 1, runId: 'offline',
     readAccountInPage: function readIdentity() {}, clickSubTab: label => 'subtab:' + label,
-    managementHydrateTimeoutMs: 200, successManagementReadTimeoutMs: 200, managementTabSettleTimeoutMs: 200, managementRowCompleteTimeoutMs: 200,
+    createPlanController, waitForCountSync, managementHydrateTimeoutMs: 200, successManagementReadTimeoutMs: 200, managementTabSettleTimeoutMs: 200, managementRowCompleteTimeoutMs: 200,
   });
   return { driver, stats: () => ({ reads, gotoCount, reloadCount, tabCount }) };
 }
@@ -1412,6 +1412,9 @@ test('a broken native cursor falls back to the independently checked all-product
 test('explicit Aurora choose-account notice proves zero while a bare add button remains unknown', () => {
   const row = '女装 ID：' + IDS30[0];
   const unbound = wf.parseMainTableRow(row + ' 请为该商品选择要投放的抖音号，或开启联盟合作达人自动投 添加抖音号');
+  const updated = row + ' 请为该商品选择要投放的抖音号，或开启“不选抖音号仅投商城”“联盟合作达人自动投” 添加抖音号';
+  assert.equal(wf.parseMainTableRow(updated).manualAccounts, 0);
+  assert.equal(wf.parseMainTableRow(updated + ' 管理抖音号').manualAccounts, null);
   assert.equal(unbound.manualAccounts, 0);
   assert.equal(unbound.manualCountKnown, true);
   assert.equal(wf.parseMainTableRow(row + ' 添加抖音号').manualAccounts, null);
@@ -1465,4 +1468,71 @@ test('a disabled batch button preserves proven bindings and replaces only fully 
     if (shape === 'gray') assert.deepEqual(result.failedIds, [R128_FAIL]);
     if (result.ok) assert.equal(result.batchApplied, false);
   }
+});
+
+test('发布后回读：普通计划也逐页核对，第二页精确命中，跨页同名拒绝', async () => {
+  const accountId = wf.BUSINESS.accountId;
+  const ids = Array.from({length:101}, (_,i)=>String(1880000000000000+i));
+  let n, duplicate = false, mounted = false;
+  const managerPage = {
+    goto: async () => { n = 1; mounted = false; },
+    evaluate: async (fn, arg) => {
+      if (typeof fn === 'string') return {clicked:true};
+      const keys = ids.slice((n-1)*100,n*100);
+      if (fn.name === 'account') return {accountId, url:'https://qianchuan.jinritemai.com/overall-prom',hasSubTabs:true};
+      if (fn.name === 'rows') return {rows:keys.map(id=>({id}))};
+      if (fn.name === 'pagination') return {total:101, activePage:n, hasNext:n===1, pageSize:100};
+      if (fn === rp.readManagementRowsInPage) {
+        assert.equal(arg.scan,true);
+        const rows = n===2 || duplicate ? [completeRow({planId:keys[0]})] : [];
+        return {accountId, ids:keys, rows, rowCount:rows.length};
+      }
+      throw Error(fn.name);
+    },
+  };
+  const d = rp.createRealDrivers({
+    managerPage, accountId, readAccountInPage:function account(){}, clickSubTab:label=>label,
+    readShopRowsInPage:function rows(){},readShopPaginationInPage:function pagination(){},
+    createPlanController:()=>({
+      switchView:async({tab})=>{ assert.equal(tab,'商品自选'); mounted=true; return {clicked:true}; },
+      preparePlanList:async()=>{ assert.equal(mounted,true); return {hasNext:true}; },
+      clickNextPage:async()=>{n++;return {clicked:true}},
+    }),
+    managementTabSettleTimeoutMs:2000, context:{},dayState:{},publishedIds:new Set(),attemptedSet:new Set(),hints:{},
+  });
+  const hit = await d.readManagementRow({planName:PLAN_NAME,accountId});
+  assert.equal(hit.planId,ids[100],JSON.stringify(hit));
+  assert.equal(hit.uniqueRow,true);
+  duplicate=true;
+  const fail = await d.readManagementRow({planName:PLAN_NAME,accountId});
+  assert.equal(fail.reason,'prior-duplicate');
+});
+
+test('发布后分页读取异常最多刷新一次，连续异常仍保留未知', async () => {
+  for (const persistent of [false,true]) {
+    let count=0;
+    const accountId=wf.BUSINESS.accountId;
+    const waits=[];
+    const h=mgmtDriver({waitForCountSync:async ms=>waits.push(ms),rowsBefore:{accountId,rowCount:1,rows:[completeRow()]},
+      createPlanController:()=>({preparePlanList:async()=>{
+        if (++count===1 || persistent) throw Object.assign(Error('分页核验失败'),{paginationMetrics:{total:76,planRows:77}});
+        return {hasNext:false};
+      }})});
+    const row=await h.driver.readManagementRow({planName:PLAN_NAME,accountId});
+    assert.equal(row.found,!persistent);
+    assert.deepEqual(waits,[60000]);
+    assert.equal(h.stats().reloadCount,1);
+    assert.equal(h.stats().gotoCount,1);
+    if (persistent) assert.equal(row.reason,'management-row-read-failed');
+  }
+});
+
+test('整批更换时原生列表须先前进才能重新选满，部分补货不受影响', () => {
+  const before = { category: '店铺新品', page: 1, seenProductIds: ['a','b'] };
+  const wait = rp.needsNativeRepairAdvance;
+  assert.equal(wait(before, before, false), true);
+  assert.equal(wait(before, before, true), false);
+  assert.equal(wait(before, {...before, seenProductIds: ['a','b','c']}, false), false);
+  assert.equal(wait(before, {...before, category: '全部'}, false), false);
+  assert.equal(wait(null, before, false), false);
 });

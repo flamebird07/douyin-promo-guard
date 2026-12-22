@@ -465,7 +465,7 @@ function provePreparationZeroConsumption(stateRaw, attempts, businessDate) {
 // 三张表必须原始存在且是对象，缺表/错型一律不可知（绝不把读不出来当成零）。因此只在本地
 // 恢复（及其幂等分支）使用下面这个严格 reader，不改全局 loader。
 const LOCAL_ATTEMPTS_TABLES = ['consumed', 'finalConsumed', 'reopenConsumed'];
-function readStrictLocalAttemptsStore(file) {
+function readStrictLocalAttemptsStore(file, { allowMissingReopen = false } = {}) {
   let text;
   try {
     if (!fs.existsSync(file)) return { ok: false, reason: 'local-recovery-attempts-file-missing' };
@@ -481,6 +481,7 @@ function readStrictLocalAttemptsStore(file) {
   }
   for (const name of LOCAL_ATTEMPTS_TABLES) {
     if (!Object.prototype.hasOwnProperty.call(parsed, name)) {
+      if (allowMissingReopen && name === 'reopenConsumed') continue;
       return { ok: false, reason: 'local-recovery-attempts-table-missing:' + name };
     }
     const table = parsed[name];
@@ -620,6 +621,7 @@ function proveLocalPublishedStoreClean(file, businessDate, runId, planNumber, st
 // 不强求真实结构中不存在的字段（如 plans[].businessDate 可为 null、frozen 无 shop 字段）。
 const PRIOR_DAY_CLOSED_ACTIVE_STATUS = 'published-success';
 const PRIOR_DAY_HEX64_RE = /^[a-f0-9]{64}$/;
+const VERIFIED_INITIAL_ONLY_CID = Symbol('verifiedInitialOnlyCid');
 function provePriorDayStateClosure(raw, date, bindAccount, bindShop) {
   const prior = String(raw.businessDate);
   if (raw.unknown === true || raw.pending === true) return { ok: false, reason: 'proof-prior-day-ambiguous' };
@@ -692,7 +694,7 @@ function provePriorDayStateClosure(raw, date, bindAccount, bindShop) {
 // 旧日出现过的每个份号与 plans 声明的每个份号都必须有 success 消费；reopen 若出现也不得引入
 // 身份/份号/manifest 冲突。历史其它日的终态 success/failed（含带已知 resolution 的 failed）
 // 只作旧事实保留，绝不改写、也不整体误拒。
-function provePriorDayAttemptsClosure(rawAttempts, closure, date) {
+function provePriorDayAttemptsClosure(rawAttempts, closure, date, verifiedInitialOnlyCid) {
   const prior = closure.sourceBusinessDate;
   const consumed = (rawAttempts && rawAttempts.consumed) || {};
   const finalConsumed = (rawAttempts && rawAttempts.finalConsumed) || {};
@@ -763,20 +765,13 @@ function provePriorDayAttemptsClosure(rawAttempts, closure, date) {
   if (String(cidRec.runId || '') === '' || String(cidRec.runId) !== closure.runId) {
     return { ok: false, reason: 'proof-prior-day-identity-mismatch' };
   }
-  // frozen CID 的 final 闭环：缺失、failed、业务日/份号/runId/manifest 任一不一致都拒绝。
-  const cidFinal = finalConsumed[closure.confirmationId];
-  if (!cidFinal || typeof cidFinal !== 'object' || String(cidFinal.status) !== 'success'
-    || String(cidFinal.businessDate || '') !== prior || Number(cidFinal.planNumber) !== closure.frozenPlanNumber) {
-    return { ok: false, reason: 'proof-prior-day-final-unclosed' };
-  }
-  if (!sameHash(cidFinal.manifestHash, closure.manifestHash)) return { ok: false, reason: 'proof-prior-day-manifest-conflict' };
-  if (String(cidFinal.runId || '') === '' || String(cidFinal.runId) !== closure.runId) {
-    return { ok: false, reason: 'proof-prior-day-identity-mismatch' };
-  }
-  // 每个被信任的旧日 success 消费都必须与其相同 CID 的 final 闭环逐字段一致。
+  // 每个旧日 success（含 frozen CID）通常都要求 final 闭环。仅独立发布面已核实
+  // 原始 final/reopen 均缺席的只读回读成功，才可用该 CID 的实际平台计划证明闭环。
   for (const cid of priorSuccessCids) {
     const ini = consumed[cid];
     const fin = finalConsumed[cid];
+    if (cid === verifiedInitialOnlyCid && cid === closure.confirmationId
+      && fin === undefined && reopenConsumed[cid] === undefined) continue;
     if (!fin || typeof fin !== 'object' || String(fin.status) !== 'success'
       || String(fin.businessDate || '') !== prior || Number(fin.planNumber) !== Number(ini.planNumber)) {
       return { ok: false, reason: 'proof-prior-day-final-unclosed' };
@@ -943,7 +938,7 @@ function proveNoPublicationPreOpen(stateFile, attemptsFile, businessDate, scope)
       // S108: the prior-day closure must ALSO close on the attempts side: no current-day trace,
       // no unresolved pending/dispatched/unknown anywhere, the frozen CID success-bound, and
       // every prior-day plan number backed by a success consumption with matching manifest.
-      const pa = provePriorDayAttemptsClosure(rawAttempts, priorClosure, date);
+      const pa = provePriorDayAttemptsClosure(rawAttempts, priorClosure, date, sc?.[VERIFIED_INITIAL_ONLY_CID]);
       if (!pa.ok) return pa;
     }
   }
@@ -1139,6 +1134,20 @@ function proveSchedulerReleaseProof(ledgerFile, statePaths, spec) {
   // re-verified at mutation time in applySchedulerReleaseToRecord.
   let entryProvenanceMethod = null;
   let policyCancelProof = null;
+  const priorReadbackGate = rec.status === 'unknown' && entry.status === 'unknown'
+    && entry.reason === 'read-only-recovery-required';
+  if (priorReadbackGate) {
+    if (planNumber !== 1 || rec.plans !== 0 || Object.keys(rec.entries).join(',') !== '1'
+      || entry.planNumber !== 1 || rec.error !== 'unknown:' + entry.reason
+      || !Number.isFinite(Date.parse(entry.at)) || wf.shanghaiDate(Date.parse(entry.at)) !== businessDate
+      || entry.runId != null || entry.startedAt != null
+      || [entry, rec].some(x => ['confirmationId', 'planId', 'manifestHash', 'nonce', 'frozen']
+        .some(k => x[k] != null))
+      || !/^\d{6,24}$/.test(String(s.accountId || ''))) {
+      return { ok: false, reason: 'release-prior-readback-entry-unbound' };
+    }
+    entryProvenanceMethod = 'prior-day-readback-closed';
+  }
   if (rec.status === 'failed-permanent' && entry.status === 'unsubmitted') {
     const entryReasonText = typeof entry.reason === 'string' ? entry.reason : '';
     if (!entryReasonText.startsWith('scheduled-pre-navigation-open-failed:')) {
@@ -1157,7 +1166,7 @@ function proveSchedulerReleaseProof(ledgerFile, statePaths, spec) {
   // record unknown/plans 0, exactly one entry '1' unknown with the exact cancel reason, rec.error
   // equal to 'unknown:'+reason, no entry/rec artifacts, and an independent fresh day-state proof
   // (preparation-stopped plan 1, no runId/frozen/CID/nonce, zero plans/consumed attempts).
-  if (rec.status === 'unknown' && entry.status === 'unknown') {
+  if (rec.status === 'unknown' && entry.status === 'unknown' && !priorReadbackGate) {
     if (Number(planNumber) !== 1) return { ok: false, reason: 'release-policy-cancel-plan-not-first' };
     if (Number(rec.plans) !== 0) return { ok: false, reason: 'release-policy-cancel-plans-not-zero' };
     if (!rec.entries || typeof rec.entries !== 'object' || Array.isArray(rec.entries)) return { ok: false, reason: 'release-policy-cancel-entries-malformed' };
@@ -1178,13 +1187,43 @@ function proveSchedulerReleaseProof(ledgerFile, statePaths, spec) {
     entryProvenanceMethod = 'pre-initial-policy-cancel';
   }
   const policyCancel = entryProvenanceMethod === 'pre-initial-policy-cancel';
-  if (!policyCancel && rec.status !== 'failed' && rec.status !== 'blocked' && !(rec.status === 'failed-permanent' && (entry.status === 'preparation-stopped' || entry.status === 'unsubmitted'))) return { ok: false, reason: 'release-record-not-terminal-failure:' + String(rec.status) };
-  if (!policyCancel && entry.status !== 'failed' && entry.status !== 'preparation-stopped' && entry.status !== 'unsubmitted') return { ok: false, reason: 'release-entry-not-prepublication:' + String(entry.status) };
+  if (!priorReadbackGate && !policyCancel && rec.status !== 'failed' && rec.status !== 'blocked' && !(rec.status === 'failed-permanent' && (entry.status === 'preparation-stopped' || entry.status === 'unsubmitted'))) return { ok: false, reason: 'release-record-not-terminal-failure:' + String(rec.status) };
+  if (!priorReadbackGate && !policyCancel && entry.status !== 'failed' && entry.status !== 'preparation-stopped' && entry.status !== 'unsubmitted') return { ok: false, reason: 'release-entry-not-prepublication:' + String(entry.status) };
   const extraFiles = Array.isArray(s.sourceExtraFiles) ? s.sourceExtraFiles : [];
   const { stateFile, attemptsFile } = statePaths;
   const sourceHash = currentPreOpenSourceHash(stateFile, attemptsFile, extraFiles);
-  const pub = proveNoPublicationPreOpen(stateFile, attemptsFile, businessDate, { planNumber, accountId: s.accountId, shop });
+  let verifiedInitialOnlyCid;
+  if (priorReadbackGate) {
+    if (!statePaths.publishedFile || !extraFiles.includes(statePaths.publishedFile)) {
+      return { ok: false, reason: 'release-prior-readback-source-missing' };
+    }
+    let raw, published;
+    try {
+      raw = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      published = JSON.parse(fs.readFileSync(statePaths.publishedFile, 'utf8'));
+    } catch (_) { return { ok: false, reason: 'release-prior-readback-source-unreadable' }; }
+    const active = raw?.active;
+    const matching = Array.isArray(published?.plans) ? published.plans.filter(p => p?.planId === active?.planId) : [];
+    const ids = new Set(Array.isArray(published?.publishedIds) ? published.publishedIds.map(String) : []);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(raw?.businessDate || '')) || raw.businessDate >= businessDate
+      || active?.recoveredBy !== 'scheduled-readback-recovery' || active.actionTaken !== false
+      || active.authorizedBy !== 'recurring-user-policy' || !/^\d{12,20}$/.test(String(active.planId || ''))
+      || matching.length !== 1 || matching[0].date !== raw.businessDate
+      || !Array.isArray(raw.plans) || !raw.plans.some(p => p?.planId === active.planId && Number(p.planNumber) === Number(active.planNumber)
+        && p.manifestHash === active.frozen?.manifestHash)
+      || !Array.isArray(active.frozen?.productIds) || !active.frozen.productIds.length
+      || !active.frozen.productIds.every(id => ids.has(String(id)))) {
+      return { ok: false, reason: 'release-prior-readback-not-durable' };
+    }
+    if (active.recoveredFrom === 'unknown-or-new-final-dialog' && active.planNumber === 1 && raw.plans.length === 1) {
+      verifiedInitialOnlyCid = active.frozen.confirmationId;
+    }
+  }
+  const pub = proveNoPublicationPreOpen(stateFile, attemptsFile, businessDate, {
+    planNumber, accountId: s.accountId, shop: s.publisherShop || shop, [VERIFIED_INITIAL_ONLY_CID]: verifiedInitialOnlyCid,
+  });
   if (!pub.ok) return { ok: false, reason: pub.reason };
+  if (priorReadbackGate && !pub.proof.priorDayClosure) return { ok: false, reason: 'release-prior-readback-source-missing' };
   if (statePaths.publishedFile && extraFiles.includes(statePaths.publishedFile)) {
     const raw = readStoreTextSafe(stateFile);
     let plans;
@@ -1221,6 +1260,7 @@ function proveSchedulerReleaseProof(ledgerFile, statePaths, spec) {
     // S126: only set for the exact legacy pre-initial policy-cancel unknown shape, carrying the
     // independent fresh day-state proof (not just the error string / 6-zero booleans).
     policyCancelProof,
+    ...(priorReadbackGate ? { priorReadbackDate: pub.proof.priorDayClosure.sourceBusinessDate } : {}),
     // Fresh-source re-read anchors: the mutation-time releaser recomputes the source hash from
     // these exact bound paths and refuses on any changed / deleted bytes.
     sourceHash,
@@ -1856,6 +1896,13 @@ function catalogTabForCategory(category) {
 }
 function isNativeScrollCategory(category) {
   return NATIVE_SCROLL_CATEGORIES.indexOf(category) !== -1;
+}
+// A reopened native picker may still show enough unused cards to fill a
+// batch. Don't commit those cards only to reject the unchanged cursor later.
+function needsNativeRepairAdvance(before, current, advanced) {
+  return !!before && isNativeScrollCategory(current.category)
+    && before.category === current.category && !advanced
+    && current.seenProductIds.length <= before.seenProductIds.length;
 }
 function isNativeScrollTab(tab) {
   return NATIVE_SCROLL_TABS.indexOf(String(tab)) !== -1;
@@ -3745,7 +3792,8 @@ function readMainTableInPage() {
     // 2026-11-22：与 parseMainTableRow 对齐——Mac 乘方创建页常见「自动拉取 N 个」（无「预估」前缀）。
     // 只认「预估…」会把「手动添加抖音号 自动拉取 0 个」读成 manualAccounts=null → 整批轮转永不触发。
     const explicitAuto=!singleManual&&/(?:预估)?自动拉取\s*\d+\s*个/.test(scope)&&!count;
-    const unboundNotice=text.includes('请为该商品选择要投放的抖音号，或开启联盟合作达人自动投')
+    const unboundNotice=(text.includes('请为该商品选择要投放的抖音号，或开启联盟合作达人自动投')
+      || text.includes('请为该商品选择要投放的抖音号，或开启“不选抖音号仅投商城”“联盟合作达人自动投”'))
       &&cells.filter(node=>txt(node)==='添加抖音号').length===1;
     const emptyAwemeCell=!count&&!singleManual&&!explicitAuto&&(unboundNotice
       ||(cell!==null&&!/管理(?:手动添加)?抖音号/.test(cell)&&/(^|\s)添加(?:手动添加)?抖音号(\s|$)/.test(cell)));
@@ -4557,6 +4605,21 @@ function createCatalogTransport(getPage, accountId) {
 }
 
 function createRealDrivers(ctx) {
+  const planPager = ctx.createPlanController?.({});
+  // Allow the tab to finish mounting before opening its page-size dropdown.
+  const selectPlanTab = (page, tab) => planPager?.switchView
+    ? planPager.switchView({page, tab})
+    : page.evaluate(ctx.clickSubTab(tab));
+  const prepareList = async (page, tab) => {
+    if (ctx.dismissPlanGuides && await page.evaluate(() => {
+      const text = document.body?.innerText || '';
+      return text.includes('24小时净成交') && text.includes('跳过') && text.includes('下一步');
+    })) {
+      await ctx.dismissPlanGuides({page, maxRounds:1});
+    }
+    return planPager?.preparePlanList({page, tab});
+  };
+  const advanceList = (page, fn) => planPager ? (planPager.advancePlanList || planPager.clickNextPage).call(planPager, {page}) : page.evaluate(fn);
   let page = ctx.page || null;
   // Last positively-read main table inside bindAccountsToAll. A failed bind must never
   // swallow explicit per-product evidence: the wrapper below returns these rows plus the
@@ -4743,7 +4806,7 @@ function createRealDrivers(ctx) {
       // and never sleeps: a page that never arrives is a bounded timeout (the caller
       // refuses), not a false success.
       if (requirePage && shape.activePage !== expectedActivePage) { prev = null; return null; }
-      const sig = JSON.stringify([shape.total, shape.pageSize, shape.activePage, shape.hasNext, shape.rows.length, shape.emptyState]);
+      const sig = JSON.stringify([shape.total, shape.pageSize, shape.activePage, shape.hasNext, shape.rows.map(r => r.id), shape.emptyState]);
       if (prev && prev.sig === sig) return { shape, stable: true };
       prev = { sig };
       return null;
@@ -5904,7 +5967,9 @@ function createRealDrivers(ctx) {
         const position=native
           ?(tab?{epoch:pickerEpoch,cat,tab,native:true}:null)
           :(cat==='全部'?{epoch:pickerEpoch,cat,page:pageNo}:null);
-        for(const raw of snap.cards) {
+        const waitForAdvance = requireForward && needsNativeRepairAdvance(
+          input.wholeBatchCursor, dayState.cursor, nativeForwardObserved);
+        for(const raw of waitForAdvance ? [] : snap.cards) {
           if(selectedIds.length>=productsPerPlan)break;
           const id=String(raw.id);
           if(selectedIds.includes(id)||publishedIds.has(id)||autoPullExcluded.has(id)
@@ -7167,7 +7232,7 @@ function createRealDrivers(ctx) {
     const snap=await openPicker();
     const selected=dayState.lastSelected.map(String);
     if(selected.length!==productsPerPlan-removeIds.length||snap.selectedCount!==0||snap.remainingCapacity!==30-selected.length)throw new Error('post-removal-picker-selected-count-mismatch');
-    const browseArgs={selectedIds:selected,needed:productsPerPlan-selected.length,hints,publishedSet:new Set(publishedIds),attemptedSet,cursor:dayState.cursor,categories:wf.CATEGORY_TAB_ORDER,onProgress,requireNextPage:requireNextPage===true};
+    const browseArgs={wholeBatchCursor:repairMode==='whole-batch-removal'?cursorBefore:null,selectedIds:selected,needed:productsPerPlan-selected.length,hints,publishedSet:new Set(publishedIds),attemptedSet,cursor:dayState.cursor,categories:wf.CATEGORY_TAB_ORDER,onProgress,requireNextPage:requireNextPage===true};
     let result;
     try {
       result=await browseProducts(browseArgs);
@@ -7374,6 +7439,30 @@ function createRealDrivers(ctx) {
   // still on creation or otherwise not a credible management view. We never fabricate a
   // filter URL/query, and never treat a sourceFrom=createSuccess string as row proof:
   // success requires the ACTUAL unique exact-name row + complete fields read from the DOM.
+  // Only record non-sensitive diagnostics. Do not log DOM text, URLs or cookies.
+  async function traceReadError(target, phase, error) {
+    if (!ctx.onReadError) return;
+    try {
+      const message = String(error?.message || '');
+      const cause = /waitForFunction.*Timeout|每页条数下拉|100 条选项/.test(message) ? 'page-size-menu'
+        : /分页/.test(message) ? 'pagination'
+        : /context was destroyed|closed|navigation/i.test(message) ? 'navigation'
+        : /Timeout|timeout/.test(message) ? 'timeout' : 'other';
+      const info = await target.evaluate(() => {
+        const visible = el => el.getClientRects().length > 0;
+        const text = document.body?.innerText || '';
+        return {
+          dialogs: [...document.querySelectorAll('[role=dialog],.aurora-qc-modal,.aurora-qc-drawer,.aurora-qc-popover')].filter(visible).length,
+          rateNotice: /访问频繁|操作频繁|过于频繁|请求过多/.test(text),
+          challenge: /人机验证|安全验证|滑块验证/.test(text),
+          rows: document.querySelectorAll('tr[data-row-key]').length,
+          pageSize: Number(document.querySelector('.aurora-qc-pagination-options .aurora-qc-select-content-value')?.innerText?.match(/\d+/)?.[0]) || null,
+        };
+      }).catch(()=>({}));
+      ctx.onReadError({phase, cause, ...info, ...error?.paginationMetrics});
+      return info;
+    } catch (_) {}
+  }
   async function readRowOnRedirectedManagementPage(planName, expectedAccount) {
     if (!page || typeof ctx.readAccountInPage !== 'function') return null;
     let identity;
@@ -7382,9 +7471,17 @@ function createRealDrivers(ctx) {
     if (typeof identity.url === 'string' && identity.url !== '' && !MANAGEMENT_ROUTE_RE.test(identity.url)) return null;
     let result;
     try {
+      if (planPager) {
+        if (!managementIdentityHydrated(identity, expectedAccount)) return null;
+        const selected = await selectPlanTab(page,'商品自选');
+        if (!selected?.clicked) return null;
+        const first = await prepareList(page, '商品自选');
+        if (first?.hasNext) return null; // Full scan on the verified management page.
+      }
       result = await until(() => page.evaluate(readManagementRowsInPage, planName), managementRowComplete(expectedAccount), successManagementReadTimeoutMs, 'success-management-row');
     } catch (error) {
       const msg = String((error && error.message) || '');
+      await traceReadError(page,'redirect',error);
       if (/success-management-row-timeout/.test(msg)) return { found: false, reason: 'management-row-or-required-fields-timeout' };
       return { found: false, reason: 'management-row-read-failed' };
     }
@@ -7392,7 +7489,120 @@ function createRealDrivers(ctx) {
     if (result.rowCount !== 1) return { found: true, uniqueRow: false, accountId: expectedAccount, reason: 'management-plan-name-not-unique' };
     return { found: true, uniqueRow: true, accountId: expectedAccount, ...result.rows[0] };
   }
-  async function readManagementRow({planName,accountId:expectedAccountId}) {
+  // Old initial-only confirmations can move off page one. Never accept a partial scan.
+  // Diagnostics have no return channel into the scan. Only project whitelisted primitives.
+  function priorTrace(planName, clicked, identity, sink) {
+    if (typeof sink !== 'function') return () => {};
+    try {
+      const u = 'unknown';
+      const hash = value => crypto.createHash('sha256').update(value).digest('hex');
+      const record = { scanId: crypto.randomUUID(), at: new Date().toISOString(), frozenNameSha256: hash(planName),
+        settledIdentityMatch: identity?.accountId ? String(identity.accountId) === String(accountId) : u,
+        settledRouteMatch: identity?.url ? MANAGEMENT_ROUTE_RE.test(String(identity.url)) : u,
+        branch: ['aurora-radio', 'aurora-tab'].includes(clicked.target) ? clicked.target
+          : typeof clicked.cls === 'string' ? 'class-fallback' : u, pages: [] };
+      const count = n => Number.isSafeInteger(n) && n >= 0 ? n : u;
+      const bool = b => typeof b === 'boolean' ? b : u;
+      const date = d => typeof d === 'string' && /^\d{4}-\d\d-\d\d$/.test(d)
+        && Number.isFinite(Date.parse(d)) && new Date(d).toISOString().startsWith(d) ? d : u;
+      const digest = ids => Array.isArray(ids) && ids.every(id => typeof id === 'string' && /^\d{12,20}$/.test(id))
+        ? hash(JSON.stringify([...new Set(ids)].sort())) : u;
+      const summary = shape => ({ activePage: count(shape?.activePage), pageSize: count(shape?.pageSize),
+        total: count(shape?.total), rowCount: count(shape?.rows?.length),
+        idsSha256: digest(shape?.rows?.map(r => String(r.id))) });
+      let page, before;
+      return (event, data, pagination) => {
+        try {
+          if (event === 'finish') return void sink(record);
+          if (event === 'page') {
+            before = data.rows.map(r => String(r.id));
+            page = { ...summary(data), after: summary(), identityMatch: u, routeMatch: u,
+              afterIdentityMatch: u, afterRouteMatch: u, snapshotIdentityMatch: u, snapshotIdsSha256: u,
+              snapshotIdsMatch: u, afterIdsMatch: u, readableNames: u, exactHits: u, activeTab: u,
+              start: u, end: u, covers20261210: u, statusActive: u, searchActive: u, filterTagsPresent: u };
+            record.pages.push(page);
+          } else if (event === 'identity' || event === 'afterIdentity') {
+            const after = event === 'afterIdentity';
+            page[after ? 'afterIdentityMatch' : 'identityMatch'] = data?.accountId ? String(data.accountId) === String(accountId) : u;
+            page[after ? 'afterRouteMatch' : 'routeMatch'] = data?.url ? MANAGEMENT_ROUTE_RE.test(String(data.url)) : u;
+          } else if (event === 'snapshot') {
+            // A successful scan snapshot has already required one readable name per visible row.
+            const c = data.controls || {}, start = date(c.start), end = date(c.end);
+            Object.assign(page, { snapshotIdentityMatch: data.accountId ? data.accountId === accountId : u,
+              snapshotIdsSha256: digest(data.ids), readableNames: count(data.ids?.length), exactHits: count(data.rowCount),
+              activeTab: ['商品自选', '全店托管'].includes(c.activeTab) ? c.activeTab : u, start, end,
+              covers20261210: start !== u && end !== u && start <= end ? start <= '2026-12-10' && end >= '2026-12-10' : u,
+              statusActive: bool(c.statusActive), searchActive: bool(c.searchActive), filterTagsPresent: bool(c.filterTagsPresent) });
+            if (Array.isArray(data.ids)) page.snapshotIdsMatch = JSON.stringify(before) === JSON.stringify(data.ids);
+          } else if (event === 'after') {
+            const rows = Array.isArray(data?.rows) ? data.rows : undefined;
+            page.after = summary({ activePage: pagination?.activePage, pageSize: pagination?.pageSize,
+              total: pagination?.total, rows });
+            if (rows) page.afterIdsMatch = JSON.stringify(before) === JSON.stringify(rows.map(r => String(r.id)));
+          }
+        } catch (_) { /* observation and sink failures are non-fatal */ }
+      };
+    } catch (_) { return () => {}; }
+  }
+  async function readPriorPages(planName, trace) {
+    const fail = reason => ({ found: false, reason });
+    const { readShopRowsInPage: rows, readShopPaginationInPage: pagination } = ctx;
+    const identityOk = async (event) => {
+      const live = await managerPage.evaluate(ctx.readAccountInPage);
+      trace(event, live);
+      return managementIdentityHydrated(live, accountId) && MANAGEMENT_ROUTE_RE.test(String(live.url));
+    };
+    try {
+      let { shape } = await settleShopTabList(rows, pagination);
+      const initial = shape;
+      trace('page', shape);
+      const { total, pageSize } = shape;
+      const pages = Math.ceil(total / pageSize);
+      if (pages <= 1 && shape.activePage === 1) return null; // keep the normal single-page wait and reload
+      if (shape.activePage > pages || pages > 20) return fail('prior-page-limit');
+      if (shape.activePage !== 1) {
+        if (!await identityOk('identity')) return fail('prior-identity');
+        if ((await managerPage.evaluate(ctx.goFirstShopPageInPage))?.clicked !== true) return fail('prior-navigation');
+        shape = (await settleShopTabList(rows, pagination, 1)).shape;
+      }
+      const seen = new Set();
+      let hit = null;
+      for (let n = 1; n <= pages; n++) {
+        if (n > 1 || shape !== initial) trace('page', shape);
+        if (!await identityOk('identity')) return fail('prior-identity');
+        const ids = shape.rows.map(row => String(row.id));
+        if (shape.total !== total || shape.pageSize !== pageSize || shape.activePage !== n
+          || ids.length !== Math.min(pageSize, total - (n - 1) * pageSize)) return fail('prior-pagination');
+        for (const id of ids) {
+          if (!/^\d{12,20}$/.test(id) || seen.has(id)) return fail('prior-id-drift');
+          seen.add(id);
+        }
+        const snap = await managerPage.evaluate(readManagementRowsInPage, { scan: true, name: planName });
+        trace('snapshot', snap);
+        const afterRows = await managerPage.evaluate(rows);
+        const afterPagination = await managerPage.evaluate(pagination);
+        const after = shopSnapshotShape(afterRows, afterPagination);
+        trace('after', afterRows, afterPagination);
+        if (!await identityOk('afterIdentity') || snap.accountId !== accountId) return fail('prior-identity');
+        if (after?.activePage !== n || after.total !== total || after.pageSize !== pageSize
+          || JSON.stringify(after.rows.map(r => String(r.id))) !== JSON.stringify(ids)
+          || JSON.stringify(snap.ids) !== JSON.stringify(ids) || snap.rowCount !== snap.rows.length)
+          return fail('prior-pagination');
+        if (snap.rowCount > 1 || (snap.rowCount && hit)) return fail('prior-duplicate');
+        if (snap.rowCount === 1) {
+          if (!managementRowComplete(accountId)(snap) || !ids.includes(snap.rows[0].planId)
+            || snap.rows[0].planName !== planName) return fail('prior-incomplete');
+          hit = snap.rows[0];
+        }
+        if (n < pages) {
+          if ((await advanceList(managerPage,ctx.goNextShopPageInPage))?.clicked !== true) return fail('prior-navigation');
+          shape = (await settleShopTabList(rows, pagination, n + 1)).shape;
+        }
+      }
+      return hit && seen.size === total ? { ...hit, found: true, uniqueRow: true, accountId } : fail('prior-no-row');
+    } catch (_) { return fail('prior-scan-unreadable'); } finally { trace('finish'); }
+  }
+  async function readManagementRow({planName,accountId:expectedAccountId,scanPrior,onPriorScan}) {
     const acc = String(expectedAccountId || accountId);
     if (acc !== String(accountId)) return { found: false, reason: 'management-account-identity-unknown' };
     const direct = await readRowOnRedirectedManagementPage(planName, acc);
@@ -7411,16 +7621,31 @@ function createRealDrivers(ctx) {
     if(!settled.ok)return {found:false,reason:settled.reason};
     const obstruction=await dismissKnownManagementObstructions(accountId);
     if(obstruction&&obstruction.reason&&obstruction.reason!=='management-obstruction-read-unsupported')return {found:false,reason:'management-obstruction-unknown'};
-    const clicked=await managerPage.evaluate(ctx.clickSubTab('商品自选'));
+    const clicked=await selectPlanTab(managerPage,'商品自选');
     if(!clicked||clicked.clicked!==true)return {found:false,reason:'management-product-self-tab-not-found'};
     const readOnce=async()=>{
+      let first;
+      try { first=await prepareList(managerPage,'商品自选'); }
+      catch (error) {
+        const info = await traceReadError(managerPage,'prepare',error);
+        return { reason:'management-row-read-failed', paginationPending:!!error?.paginationMetrics,
+          stop:info?.challenge || info?.rateNotice };
+      }
+      if (first?.hasNext || (scanPrior === true && (!direct || direct.reason==='management-row-or-required-fields-timeout'))) {
+        const scanned = await readPriorPages(planName, priorTrace(planName, clicked, settled.identity, onPriorScan));
+        if (scanned?.reason === 'prior-no-row' && !scanPrior) return {reason:'management-row-or-required-fields-timeout'};
+        if (scanned) return {scanned};
+        if (first?.hasNext) return {reason:'management-row-read-failed'};
+      }
       try { return {result:await until(()=>managerPage.evaluate(readManagementRowsInPage,planName),managementRowComplete(accountId),managementRowCompleteTimeoutMs,'management-row-complete')}; }
       catch(error) {
+        await traceReadError(managerPage,'rows',error);
         if(/management-row-complete-timeout/.test(String(error&&error.message||'')))return {reason:'management-row-or-required-fields-timeout'};
         return {reason:'management-row-read-failed'};
       }
     };
     let read=await readOnce();
+    if(read.scanned)return read.scanned;
     // The SPA management list can keep serving its OLD cached rows (real evidence: 46
     // rows with no same-name/new-id row right after a successful publish). ONE bounded,
     // READ-ONLY reload of the SAME correct management page is allowed, followed by a
@@ -7428,15 +7653,19 @@ function createRealDrivers(ctx) {
     // enables/stops or deletes, and it never accepts a row from another shop, an old
     // plan or a fuzzy name: every gate below is the SAME exact-name/new-id contract.
     let reloaded=false;
-    if(!read.result&&read.reason==='management-row-or-required-fields-timeout'&&typeof managerPage.reload==='function'){
+    if(!read.stop && !read.result && ['management-row-or-required-fields-timeout','management-row-read-failed'].includes(read.reason) && typeof managerPage.reload==='function'){
+      // The new plan can appear before the server updates the count. Allow
+      // propagation once, with no clicks or requests during the wait.
+      if (read.paginationPending) await (ctx.waitForCountSync || sleep)(60000);
       try { await managerPage.reload({waitUntil:'domcontentloaded',timeout:60000}); } catch(_) { return {found:false,reason:'management-row-or-required-fields-timeout'}; }
       const resettled=await settleManagementIdentity(accountId);
       if(!resettled.ok)return {found:false,reason:resettled.reason};
       const again=await dismissKnownManagementObstructions(accountId);
       if(again&&again.reason&&again.reason!=='management-obstruction-read-unsupported')return {found:false,reason:'management-obstruction-unknown'};
-      const reclicked=await managerPage.evaluate(ctx.clickSubTab('商品自选'));
+      const reclicked=await selectPlanTab(managerPage,'商品自选');
       if(!reclicked||reclicked.clicked!==true)return {found:false,reason:'management-product-self-tab-not-found'};
       read=await readOnce();
+      if(read.scanned)return read.scanned;
       reloaded=!!read.result;
     }
     if(!read.result)return {found:false,reason:read.reason||'management-row-read-failed'};
@@ -7453,8 +7682,9 @@ function createRealDrivers(ctx) {
       if(typeof readRows!=='function'||typeof readPagination!=='function'||typeof goFirst!=='function'||typeof goNext!=='function')return {readOk:false,enabled:null,reason:'current-shop-state-read-contract-missing'};
       const allRows=[];
       for(const tabName of ['商品自选','全店托管']) {
-        const tab=await managerPage.evaluate(ctx.clickSubTab(tabName));
+        const tab=await selectPlanTab(managerPage,tabName);
         if(!tab||tab.clicked!==true)return {readOk:false,enabled:null,reason:'current-shop-state-tab-not-confirmed:'+tabName};
+        await prepareList(managerPage,tabName);
         // R36: a just-switched tab may briefly show the PREVIOUS tab's cached total
         // or an intermediate total that later grows; the FIRST numeric total is not
         // settled. Settle the rows + pagination twice-consecutive-consistent (with
@@ -7483,7 +7713,7 @@ function createRealDrivers(ctx) {
           allTabRows.push(...shape.rows);
           if(pageNo<totalPages) {
             const before=ids.slice().sort().join(',');
-            const move=await managerPage.evaluate(goNext);
+            const move=await advanceList(managerPage,goNext);
             if(!move||move.clicked!==true)return {readOk:false,enabled:null,reason:'current-shop-state-next-page-unavailable:'+tabName};
             try { shape=await until(async()=>{const [r2,p2]=await Promise.all([managerPage.evaluate(readRows),managerPage.evaluate(readPagination)]);const s=shopSnapshotShape(r2,p2);if(!s||s.total!==total||s.activePage!==pageNo+1)return null;if(s.rows.map(row=>String(row.id||'')).sort().join(',')===before)return null;return s;},x=>x!==null,managementTabSettleTimeoutMs,'current-shop-state-page'); }
             catch(error){ return {readOk:false,enabled:null,reason:'current-shop-state-page-transition-timeout:'+tabName}; }
@@ -7531,11 +7761,11 @@ function createRealDrivers(ctx) {
       if(!settled.ok)return {absenceConfirmed:false,absent:false,present:false,reason:settled.reason};
       const obstruction=await dismissKnownManagementObstructions(accountId);
       if(obstruction&&obstruction.reason&&obstruction.reason!=='management-obstruction-read-unsupported')return {absenceConfirmed:false,absent:false,present:false,reason:'management-obstruction-unknown'};
-      const tab=await managerPage.evaluate(ctx.clickSubTab('商品自选'));
+      const tab=await selectPlanTab(managerPage,'商品自选');
       if(!tab||tab.clicked!==true)return {absenceConfirmed:false,absent:false,present:false,reason:'absence-tab-not-confirmed'};
       if(typeof ctx.readShopRowsInPage!=='function'||typeof ctx.readShopPaginationInPage!=='function'||typeof ctx.goFirstShopPageInPage!=='function'||typeof ctx.goNextShopPageInPage!=='function')return {absenceConfirmed:false,absent:false,present:false,reason:'absence-read-contract-missing'};
       let listSettled;
-      try { listSettled=await settleShopTabList(ctx.readShopRowsInPage,ctx.readShopPaginationInPage); }
+      try { await prepareList(managerPage,'商品自选'); listSettled=await settleShopTabList(ctx.readShopRowsInPage,ctx.readShopPaginationInPage); }
       catch(error){ return {absenceConfirmed:false,absent:false,present:false,reason:'absence-tab-list-settle-timeout'}; }
       let shape=listSettled.shape;
       if(shape.activePage!==1){
@@ -7573,7 +7803,7 @@ function createRealDrivers(ctx) {
         seenPlanIds.push(...ids);scanned+=ids.length;
         if(pageNo<totalPages){
           const before=ids.slice().sort().join(',');
-          const move=await managerPage.evaluate(ctx.goNextShopPageInPage);
+          const move=await advanceList(managerPage,ctx.goNextShopPageInPage);
           if(!move||move.clicked!==true)return {absenceConfirmed:false,present:false,reason:'absence-next-page-unavailable'};
           try { shape=await until(async()=>{const [r2,p2]=await Promise.all([managerPage.evaluate(ctx.readShopRowsInPage),managerPage.evaluate(ctx.readShopPaginationInPage)]);const s=shopSnapshotShape(r2,p2);if(!s||s.total!==baseTotal||s.activePage!==pageNo+1)return null;if(s.rows.map(x=>String(x&&x.id||'')).sort().join(',')===before)return null;return s;},x=>x!==null,managementTabSettleTimeoutMs,'absence-page'); }
           catch(error){ return {absenceConfirmed:false,present:false,reason:'absence-page-transition-timeout'}; }
@@ -8437,7 +8667,7 @@ async function main() {
     if(shopArg.error)throw new Error(shopArg.error);
     const legacyProfile=shopProfile.profileFromBusiness(wf.BUSINESS);
     const legacyDefault=(!shopArg.shop||shopArg.shop===wf.BUSINESS.shop)&&!shopArg.account&&!shopArg.targets;
-    const {openChengfangShop,readChengfangAccountInPage,clickChengfangSubTab,collectChengfangRowsInPage,collectChengfangPaginationInPage,clickChengfangFirstPageInPage,clickChengfangNextPageInPage,closeBrowser}=require(path.join(root,'src/adapters/chengfang-reader'));
+    const {openChengfangShop,createChengfangController,readChengfangAccountInPage,clickChengfangSubTab,collectChengfangRowsInPage,collectChengfangPaginationInPage,clickChengfangFirstPageInPage,clickChengfangNextPageInPage,closeBrowser}=require(path.join(root,'src/adapters/chengfang-reader'));
     const {loadConfig}=require(path.join(root,'src/config'));
     const cfg=loadConfig();if(!cfg.ready)throw new Error('project-config-not-ready');
     // 手动入口也必须用页面保存的 ROI/预算（客户 2026-10-11）：ROI 取本店配置 targetRoi
@@ -8568,7 +8798,7 @@ async function main() {
       if(wf.hasUnresolvedPlan(activeState))throw new Error('day-state-pending-or-unknown-read-only-recovery-required');
       dayState={...activeState,runId,businessDate:date,active:null,lastSelected:[]};
       const attemptedSet=new Set(dayState.attempted||[]);const hints={...(dayState.hints||{})};
-      const drivers=createRealDrivers({onCatalogEnd:page=>recordCatalogEnd(paths,business,wf.shanghaiDate(Date.now()),page),page:null,managerPage,context,dayState,persist,publishedIds,attemptedSet,hints,accountId:business.accountId,business,boundAccounts:business.boundAccounts||null,productsPerPlan:business.productsPerPlan,creationUrl:business.creationUrl,managementUrl:shopProfile.managementUrlFor(business),legacyBusiness:legacyDefault,guidancePrivateDir:guidanceScope.privateDir,opened,projectRoot:root,planNumber,runId,dismissObstructions:true,cancelConfirmHandling:true,requireDrawerStability:true,readAccountInPage:readChengfangAccountInPage,clickSubTab:clickChengfangSubTab,readShopRowsInPage:collectChengfangRowsInPage,readShopPaginationInPage:collectChengfangPaginationInPage,goFirstShopPageInPage:clickChengfangFirstPageInPage,goNextShopPageInPage:clickChengfangNextPageInPage});
+      const drivers=createRealDrivers({onCatalogEnd:page=>recordCatalogEnd(paths,business,wf.shanghaiDate(Date.now()),page),page:null,managerPage,context,dayState,persist,publishedIds,attemptedSet,hints,accountId:business.accountId,business,boundAccounts:business.boundAccounts||null,productsPerPlan:business.productsPerPlan,creationUrl:business.creationUrl,managementUrl:shopProfile.managementUrlFor(business),legacyBusiness:legacyDefault,guidancePrivateDir:guidanceScope.privateDir,opened,projectRoot:root,planNumber,runId,dismissObstructions:true,cancelConfirmHandling:true,requireDrawerStability:true,readAccountInPage:readChengfangAccountInPage,clickSubTab:clickChengfangSubTab,createPlanController:createChengfangController,readShopRowsInPage:collectChengfangRowsInPage,readShopPaginationInPage:collectChengfangPaginationInPage,goFirstShopPageInPage:clickChengfangFirstPageInPage,goNextShopPageInPage:clickChengfangNextPageInPage});
       // The manager page/context and drivers are held for the complete run. Each
       // preparation creates its own fresh creation page and never carries an old
       // selected list or confirmation into the next plan.
@@ -8853,7 +9083,7 @@ function recoveryReadbackDrivers(o, opened, business, adapterRoot, readAccountFn
     managementUrl: shopProfile.managementUrlFor(business), legacyBusiness: legacyDefault === true,
     opened, projectRoot: adapterRoot, planNumber: 1, runId: 'readback-recovery',
     readAccountInPage: readAccountFn, clickSubTab: clickSubTabFn,
-    readShopRowsInPage: readers.collectChengfangRowsInPage, readShopPaginationInPage: readers.collectChengfangPaginationInPage,
+    createPlanController: readers.createChengfangController, readShopRowsInPage: readers.collectChengfangRowsInPage, readShopPaginationInPage: readers.collectChengfangPaginationInPage,
     goFirstShopPageInPage: readers.clickChengfangFirstPageInPage, goNextShopPageInPage: readers.clickChengfangNextPageInPage,
     successManagementReadTimeoutMs: Number.isInteger(o.successManagementReadTimeoutMs) && o.successManagementReadTimeoutMs > 0 ? o.successManagementReadTimeoutMs : undefined,
   });
@@ -9020,6 +9250,7 @@ async function runScheduledPlan(businessInput, opts) {
     opened = await openShopFn({
       loginCfg: cfg.config.login,
       shopCfg: navigationShopCfg(shopCfg, business.accountId),
+      ...(shopCfg.id === '敏姐女装定制' ? { waitForMinjieDialogExit: true } : {}),
       headless: o.headless === true,
       ...(process.platform === 'darwin' && o.headless === true ? { useFullChromium: true } : {}),
     });
@@ -9141,6 +9372,11 @@ async function runScheduledPlan(businessInput, opts) {
     const driversFactory = typeof o.driversFactory === 'function' ? o.driversFactory : createRealDrivers;
     drivers = driversFactory({
       page: null, managerPage: opened.target, context, dayState, persist, publishedIds, attemptedSet, hints,
+      dismissPlanGuides: readers.dismissKnownChengfangOverlays,
+      onReadError: event => {
+        if (!o.driversFactory) fs.appendFileSync(path.join(ROOT,'stuck-page.log'),
+          new Date().toISOString()+' '+JSON.stringify({shop:business.shop,planNumber,...event})+'\n',{mode:0o600});
+      },
       onCatalogEnd: page => recordCatalogEnd(paths, business, wf.shanghaiDate(nowOf()), page),
       retryEligibleIds,
       assertPreparationDay: () => {
@@ -9152,7 +9388,7 @@ async function runScheduledPlan(businessInput, opts) {
       guidancePrivateDir: guidanceScope.privateDir, opened, projectRoot: adapterRoot, planNumber, runId,
       readAccountInPage: readAccountFn, clickSubTab: clickSubTabFn,
       dismissObstructions: true, cancelConfirmHandling: true, requireDrawerStability: true,
-      readShopRowsInPage: readers.collectChengfangRowsInPage, readShopPaginationInPage: readers.collectChengfangPaginationInPage,
+      createPlanController: readers.createChengfangController, readShopRowsInPage: readers.collectChengfangRowsInPage, readShopPaginationInPage: readers.collectChengfangPaginationInPage,
       goFirstShopPageInPage: readers.clickChengfangFirstPageInPage, goNextShopPageInPage: readers.clickChengfangNextPageInPage,
       awaitFinalDialogTimeoutMs: Number.isInteger(o.awaitFinalDialogTimeoutMs) ? o.awaitFinalDialogTimeoutMs : undefined,
     });
@@ -9744,6 +9980,7 @@ async function discoverShopAccountByLiveSession(shopCfg, business, opts) {
     opened = await openShopFn({
       loginCfg,
       shopCfg: navigationShopCfg(shopCfg, business && business.accountId),
+      ...(shopCfg.id === '敏姐女装定制' ? { waitForMinjieDialogExit: true } : {}),
       headless: o.headless === true,
       ...(process.platform === 'darwin' && o.headless === true ? { useFullChromium: true } : {}),
       restoreCandidatePolicy,
@@ -9787,6 +10024,7 @@ async function discoverShopAccountByLiveSession(shopCfg, business, opts) {
 //       identity, never a fabricated account.
 async function recoverShopDayReadback(shopLike, businessDate, opts) {
   const o = opts || {};
+  const expected = o.expectedReadback;
   const shop = String((shopLike && (shopLike.shop || shopLike.name)) || '').trim();
   if (!shop) return { ok: false, status: 'failed', reason: 'recovery-shop-missing' };
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(businessDate || ''))) return { ok: false, status: 'failed', reason: 'recovery-business-date-invalid' };
@@ -9823,10 +10061,23 @@ async function recoverShopDayReadback(shopLike, businessDate, opts) {
   const readAccountFn = typeof o.readAccountInPage === 'function' ? o.readAccountInPage : readers.readChengfangAccountInPage;
   const clickSubTabFn = typeof o.clickSubTab === 'function' ? o.clickSubTab : readers.clickChengfangSubTab;
   if (typeof openShopFn !== 'function' || typeof readAccountFn !== 'function') return { ok: false, status: 'failed', reason: 'recovery-reader-capability-missing' };
+  let recoveryStage = 'scope';
   let opened = null, releaseLock = null, drivers = null, identityVerified = false;
   try {
-    opened = await openShopFn({ loginCfg: cfg.config.login, shopCfg: navigationShopCfg(shopCfg, business.accountId), headless: o.headless === true });
+    if (expected) {
+      if (!inputAccount || business.accountId !== inputAccount) {
+        return { ok: false, status: 'blocked', reason: 'recovery-account-not-bound' };
+      }
+      releaseLock = acquireLock(scheduledStatePaths(business, shopProfile.isLegacyDefaultProfile(business, legacyProfile), stateRoot).lockFile);
+    }
+    recoveryStage = 'open';
+    opened = await openShopFn({
+      loginCfg: cfg.config.login, shopCfg: navigationShopCfg(shopCfg, business.accountId), headless: o.headless === true,
+      ...(expected && process.platform === 'darwin' && o.headless === true ? { useFullChromium: true } : {}),
+      ...(expected && shopCfg.authRecoveryPolicy ? { restoreCandidatePolicy: shopCfg.authRecoveryPolicy } : {}),
+    });
     if (!opened || !opened.target || !opened.context) return { ok: false, status: 'failed', reason: 'recovery-shop-open-incomplete' };
+    recoveryStage = 'identity';
     const identity = await opened.target.evaluate(readAccountFn);
     const liveCheck = shopProfile.verifyLiveIdentity(business, String(identity && identity.accountId));
     if (!liveCheck.ok) return { ok: false, status: 'blocked', reason: 'live-account-identity-unverified:' + liveCheck.reason };
@@ -9834,7 +10085,7 @@ async function recoverShopDayReadback(shopLike, businessDate, opts) {
     identityVerified = true;
     const legacyDefault = shopProfile.isLegacyDefaultProfile(business, legacyProfile);
     const paths = scheduledStatePaths(business, legacyDefault, stateRoot);
-    releaseLock = acquireLock(paths.lockFile);
+    if (!releaseLock) releaseLock = acquireLock(paths.lockFile);
     const STATE_FILE = paths.stateFile, PUBLISHED_FILE = paths.publishedFile, ATTEMPTS_FILE = paths.attemptsFile;
     if (paths.isolated) {
       const identityFile = path.join(paths.dir, 'shop-identity.json');
@@ -9845,11 +10096,36 @@ async function recoverShopDayReadback(shopLike, businessDate, opts) {
       }
     }
     if (!fs.existsSync(STATE_FILE)) return { ok: true, status: 'nothingToRecover', reason: 'no-day-state-file', ...summaryBase, accountId: business.accountId };
+    recoveryStage = 'scope';
     const stateRaw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    if (expected) {
+      // The normal attempts writer only creates reopenConsumed on first
+      // reopen. This path verifies an existing submission, never zero usage.
+      const rawAttempts = readStrictLocalAttemptsStore(ATTEMPTS_FILE, {
+        allowMissingReopen: ['management-row-read-failed', 'management-row-or-required-fields-timeout',
+          'management-identity-hydrate-timeout'].includes(expected.reason),
+      });
+      if (!rawAttempts.ok) return { ok: false, status: 'unknown', noReplay: true, reason: rawAttempts.reason };
+    }
     const attempts = guard.loadAttemptsStore(ATTEMPTS_FILE);
     const a = (stateRaw && stateRaw.active) || {};
     const frozen = a.frozen || {};
     const cid = String(frozen.confirmationId || '');
+    const priorInitialOnly = expected && a.reason === 'unknown-or-new-final-dialog'
+      && a.planNumber === 1 && businessDate < wf.shanghaiDate(nowMs())
+      && attempts.finalConsumed?.[cid] === undefined && Array.isArray(stateRaw.plans) && stateRaw.plans.length === 0;
+    if (expected && (a.status !== 'publish-unknown' || a.authorizedBy !== 'recurring-user-policy'
+      || a.reason !== expected.reason || String(stateRaw.businessDate) !== businessDate || stateRaw.unknown || stateRaw.pending
+      || (stateRaw.shop != null && String(stateRaw.shop) !== shop)
+      || (stateRaw.accountId != null && String(stateRaw.accountId) !== business.accountId)
+      || String(frozen.businessDate) !== businessDate || String(frozen.accountId) !== business.accountId
+      || (frozen.shop != null && String(frozen.shop) !== shop)
+      || a.planNumber !== expected.planNumber || Number(frozen.planNumber) !== expected.planNumber
+      || !cid || cid !== expected.confirmationId || frozen.manifestHash !== expected.manifestHash
+      || SCHEDULED_RUN_ORIGIN_RE.exec(String(frozen.runId || ''))?.[1] !== businessDate
+      || (!attempts.finalConsumed?.[cid] && !priorInitialOnly) || attempts.reopenConsumed?.[cid])) {
+      return { ok: false, status: 'unknown', noReplay: true, reason: 'scheduled-readback-scope-changed' };
+    }
     drivers = recoveryReadbackDrivers(o, opened, business, adapterRoot, readAccountFn, clickSubTabFn, readers, legacyDefault, stateRaw);
     // (c) idempotent: the SAME scheduled confirmation already durably promoted → no page read.
     if (a.status === 'published-success' && cid && String(frozen.businessDate || '') === businessDate
@@ -9868,7 +10144,7 @@ async function recoverShopDayReadback(shopLike, businessDate, opts) {
       const rec0 = (attempts.consumed || {})[cid];
       const cc0 = Array.isArray(stateRaw.confirmationConsumptions) ? stateRaw.confirmationConsumptions : [];
       const ccHit = cc0.some(c => c && String(c.confirmationId || '') === cid);
-      if (!rec0 && unresolved.length === 0 && !ccHit && frozen.planName) {
+      if (!expected && !rec0 && unresolved.length === 0 && !ccHit && frozen.planName) {
         const absence = await drivers.readManagementAbsence({ planName: String(frozen.planName), accountId: business.accountId });
         if (absence?.absenceConfirmed === true && absence.absent === true
           && String(absence.accountId) === String(business.accountId)) {
@@ -9939,8 +10215,10 @@ async function recoverShopDayReadback(shopLike, businessDate, opts) {
         || !(Number.isInteger(frozenProducts) && frozenProducts > 0)) {
         return { ok: true, status: 'unknown', noReplay: true, reason: 'recovery-frozen-expectation-unproven', ...summaryBase, accountId: business.accountId };
       }
+      recoveryStage = 'row';
       let rb = null;
-      try { rb = await drivers.readManagementRow({ planName: String(frozen.planName), accountId: business.accountId }); } catch (_) { rb = null; }
+      try { rb = await drivers.readManagementRow({ planName: String(frozen.planName), accountId: business.accountId,
+        scanPrior: priorInitialOnly && shop === '敏敏高定私服', onPriorScan: o.onPriorScan }); } catch (_) { rb = priorInitialOnly && shop === '敏敏高定私服' ? { found: false, reason: 'management-row-read-failed' } : null; }
       const publishedStore = wf.loadPublishedStore(PUBLISHED_FILE, paths.seedFile, business.accountId);
       const existingPlanIds = [...new Set([
         ...(publishedStore.plans || []).map(p => String((p && p.planId) || '')).filter(Boolean),
@@ -9979,6 +10257,7 @@ async function recoverShopDayReadback(shopLike, businessDate, opts) {
       if (!/^\d{12,20}$/.test(planId)) return { ok: true, status: 'unknown', noReplay: true, reason: 'recovered-plan-id-invalid', ...summaryBase, accountId: business.accountId };
       // per-fact immediate persistence, attempts first so a crash can never leave the day
       // state claiming success while the ledger still shows an unresolved publish.
+      recoveryStage = 'persist';
       const storeNow = guard.loadAttemptsStore(ATTEMPTS_FILE);
       if ((storeNow.consumed || {})[cid] && storeNow.consumed[cid].status !== 'success'
         && guard.recordPublicationOutcome(ATTEMPTS_FILE, cid, 'success') !== true) {
@@ -10013,6 +10292,7 @@ async function recoverShopDayReadback(shopLike, businessDate, opts) {
         authorizedBy: 'recurring-user-policy',
         postPublishEnable: { status: planFact.status, reason: current.reason || planFact.gap || null, actionTaken: false },
         actionTaken: false, recoveredBy: 'scheduled-readback-recovery', recoveredAt: new Date(nowMs()).toISOString(),
+        ...(priorInitialOnly ? { recoveredFrom: a.reason } : {}),
       };
       wf.persistDayState(STATE_FILE, latest);
       return { ok: true, status: 'recovered', planNumber: Number(frozen.planNumber), planId, confirmationId: cid, manifestHash: String(frozen.manifestHash), enableStatus: planFact.status, ...summaryBase, accountId: business.accountId };
@@ -10090,9 +10370,9 @@ async function recoverShopDayReadback(shopLike, businessDate, opts) {
     }
     return { ok: true, status: 'nothingToRecover', ...summaryBase, accountId: business.accountId };
   } catch (error) {
-    return { ok: false, status: 'failed', reason: 'recovery-exception:' + scheduledErrorText(error) };
+    return { ok: false, status: 'failed', recoveryStage, reason: 'recovery-exception:' + scheduledErrorText(error) };
   } finally {
-    if (opened && identityVerified) {
+    if (!expected && opened && identityVerified) {
       try {
         const drv = drivers || createRealDrivers({ page: opened.target, managerPage: opened.target, context: opened.context, dayState: {}, persist: () => {}, publishedIds: new Set(), attemptedSet: new Set(), hints: {}, accountId: business.accountId, business, opened, projectRoot: adapterRoot, planNumber: 1, runId: 'recovery-cleanup' });
         await Promise.resolve(drv.saveCookies()).catch(() => {});
@@ -10696,7 +10976,7 @@ async function closeExpiredScheduledKnownFinalUnsubmitted(deps) {
   }
 }
 
-module.exports={publisherStatePaths,bindingAccountsSnapshotSettled,bindingPanelSettled,accountDrawerCancelConfirmInPage,managementObstructionActionInPage,publishExplicitFailureReplacementOnly,atomicWrite,acquireLock,until,listManualUnresolved,shouldRunReadOnlyRecovery,proveNoPublicationPreOpen,proveSchedulerReleaseProof,provePreInitialPolicyCancelState,applyProvenPreInitialPolicyCancelClose,recoverLocalPreparationClose,sha256Hex,preOpenSourceHash,currentPreOpenSourceHash,nativeAdvanceCursor,navigationShopCfg,pickerBatchStateMatches,normalizeCatalogCategory,catalogTabForCategory,isNativeScrollCategory,isNativeScrollTab,unionCatalogIds,parseCatalogRequestUrl,parseCatalogResponseBody,nativeScrollStateInPage,nativeScrollStepInPage,restoreNativeMarkerNudgeInPage,createCatalogTransport,CATEGORY_TAB,NATIVE_SCROLL_CATEGORIES,NATIVE_SCROLL_TABS,CATALOG_ORIGIN,CATALOG_PATH,CATALOG_INITIAL_CURSOR,CATALOG_NATIVE_MODE,openPickerInPage,ensureCommissionInPage,ensureDirectPayOffInPage,drawerSnapshotInPage,clickDrawerTabInPage,numericPickerPagingInPage,selectNativeCardInPage,deselectNativeCardInPage,removeNativeCardInPage,confirmDraftRemovalInPage,bindingDrawerSnapshotInPage,bindingRowTooltipInPage,selectAllAccountsInPage,applyBatchAccountsInPage,confirmBatchAccountsApplyInPage,batchAddAllModalSnapshotInPage,confirmBatchAddAllModalInPage,batchResultSnapshotInPage,acknowledgeBatchResultInPage,closeKnownPartialResultInPage,acceptPartialDraftWarningInPage,openAnchorManagementInPage,cancelAutoOpenedDrawerInPage,selectBindingDrawerPanelInPage,bindingOverlaySnapshotInPage,classifyAndCancelAutoPullInPage,readMainTableInPage,creationPlanNameInPage,readManagementRowsInPage,dialogLandscapeSnapshotInPage,finalDialogSnapshotInPage,clickFinalConfirmInPage,guidanceActionInPage,guidanceStorageCaptureInPage,guidanceRestoreInitScript,isAllowedGuidanceKey,validateGuidanceState,guidanceFilePath,guidanceScopeFor,readPrivateGuidanceState,persistPrivateGuidanceState,installGuidanceRestore,runGuidanceOnPage,runGuidancePhase,handleLateGuidanceBeforeNativeAdvance,createRealDrivers,buildScheduledPreparationDiagnostic,shanghaiPlanName,inspectRecoveryOnly,resumeKnownFinalOnly,resumeScheduledKnownFinalOnly,reconcilePublishedReadbackOnly,runScheduledPlan,readDaySuccessForShop,discoverShopAccountByLiveSession,classifyProvenEnableStoppedState,applyProvenEnableStoppedClose,recoverShopDayReadback,scheduledErrorText,reconcileManualUiPublication,manualUiSuccessPlanNumbers,nextPlanNumberForDay,closeExpiredScheduledKnownFinalUnsubmitted,sweepOverlays,main};
+module.exports={needsNativeRepairAdvance,publisherStatePaths,bindingAccountsSnapshotSettled,bindingPanelSettled,accountDrawerCancelConfirmInPage,managementObstructionActionInPage,publishExplicitFailureReplacementOnly,atomicWrite,acquireLock,until,listManualUnresolved,shouldRunReadOnlyRecovery,proveNoPublicationPreOpen,proveSchedulerReleaseProof,provePreInitialPolicyCancelState,applyProvenPreInitialPolicyCancelClose,recoverLocalPreparationClose,sha256Hex,preOpenSourceHash,currentPreOpenSourceHash,nativeAdvanceCursor,navigationShopCfg,pickerBatchStateMatches,normalizeCatalogCategory,catalogTabForCategory,isNativeScrollCategory,isNativeScrollTab,unionCatalogIds,parseCatalogRequestUrl,parseCatalogResponseBody,nativeScrollStateInPage,nativeScrollStepInPage,restoreNativeMarkerNudgeInPage,createCatalogTransport,CATEGORY_TAB,NATIVE_SCROLL_CATEGORIES,NATIVE_SCROLL_TABS,CATALOG_ORIGIN,CATALOG_PATH,CATALOG_INITIAL_CURSOR,CATALOG_NATIVE_MODE,openPickerInPage,ensureCommissionInPage,ensureDirectPayOffInPage,drawerSnapshotInPage,clickDrawerTabInPage,numericPickerPagingInPage,selectNativeCardInPage,deselectNativeCardInPage,removeNativeCardInPage,confirmDraftRemovalInPage,bindingDrawerSnapshotInPage,bindingRowTooltipInPage,selectAllAccountsInPage,applyBatchAccountsInPage,confirmBatchAccountsApplyInPage,batchAddAllModalSnapshotInPage,confirmBatchAddAllModalInPage,batchResultSnapshotInPage,acknowledgeBatchResultInPage,closeKnownPartialResultInPage,acceptPartialDraftWarningInPage,openAnchorManagementInPage,cancelAutoOpenedDrawerInPage,selectBindingDrawerPanelInPage,bindingOverlaySnapshotInPage,classifyAndCancelAutoPullInPage,readMainTableInPage,creationPlanNameInPage,readManagementRowsInPage,dialogLandscapeSnapshotInPage,finalDialogSnapshotInPage,clickFinalConfirmInPage,guidanceActionInPage,guidanceStorageCaptureInPage,guidanceRestoreInitScript,isAllowedGuidanceKey,validateGuidanceState,guidanceFilePath,guidanceScopeFor,readPrivateGuidanceState,persistPrivateGuidanceState,installGuidanceRestore,runGuidanceOnPage,runGuidancePhase,handleLateGuidanceBeforeNativeAdvance,createRealDrivers,buildScheduledPreparationDiagnostic,shanghaiPlanName,inspectRecoveryOnly,resumeKnownFinalOnly,resumeScheduledKnownFinalOnly,reconcilePublishedReadbackOnly,runScheduledPlan,readDaySuccessForShop,discoverShopAccountByLiveSession,classifyProvenEnableStoppedState,applyProvenEnableStoppedClose,recoverShopDayReadback,scheduledErrorText,reconcileManualUiPublication,manualUiSuccessPlanNumbers,nextPlanNumberForDay,closeExpiredScheduledKnownFinalUnsubmitted,sweepOverlays,main};
 
 module.exports.resolvePublisherStatePaths = resolvePublisherStatePaths;
 

@@ -504,7 +504,8 @@ function parseMainTableRow(rowText) {
   // 已知零手动绑定状态，正则同时接受两种前缀。
   const autoPullOnly = !mm && !singleManual && /(?:预估)?自动拉取\s*\d+\s*个/.test(text);
   const explicitUnbound = !mm && !singleManual && !/管理(?:手动添加)?抖音号/.test(text)
-    && text.includes('请为该商品选择要投放的抖音号，或开启联盟合作达人自动投 添加抖音号');
+    && (text.includes('请为该商品选择要投放的抖音号，或开启联盟合作达人自动投 添加抖音号')
+      || text.includes('请为该商品选择要投放的抖音号，或开启“不选抖音号仅投商城”“联盟合作达人自动投” 添加抖音号'));
   const manualAccounts = mm ? Number(mm[1]) : (singleManual ? 1 : (autoPullOnly || explicitUnbound ? 0 : null));
   return {
     productId: uniq.length === 1 ? uniq[0] : null,

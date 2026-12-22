@@ -153,6 +153,7 @@ function loadRealDeps() {
     readDaySuccess: publisher.readDaySuccessForShop,
     readCatalogRest: publisher.readCatalogRest,
     discoverAccount: publisher.discoverShopAccountByLiveSession,
+    recoverPublicationReadback: publisher.recoverShopDayReadback,
     // R7：本地准备恢复（无浏览器、纯文件、锁内 CAS 收口）——同一 run-plans 既有导出，
     // 绝不 import watch-drill / Monitor；缺导出时恢复钩子不接线（诚实不可用，不伪造）。
     recoverLocalPreparation: typeof publisher.recoverLocalPreparationClose === 'function' ? publisher.recoverLocalPreparationClose : null,
@@ -180,6 +181,15 @@ function strictZeroConsumptionProof(p) {
 
 const SCHEDULED_RUN_ORIGIN_RE = /^plan-scheduler-(\d{4}-\d{2}-\d{2})-[0-9a-f]{16}$/;
 
+// 历史确认日期必须是真实日历日期：先 ISO 形状，再按 UTC 解析，最后回读 ISO 日期
+// 必须逐字 round-trip（拒绝 2026-02-30、2026-13-01 等被解析器归一化的伪日期）。
+function isRealCalendarDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const ms = Date.parse(value + 'T00:00:00Z');
+  if (!Number.isFinite(ms)) return false;
+  return new Date(ms).toISOString().slice(0, 10) === value;
+}
+
 // R13：唯一被允许进入显式首份 NP 恢复支路的精确 scheduled-run exception reason
 // （简尚 2026-10-25 20:07 实录：numeric pager 遮挡在 30 商品冻结前抛异常、attempts
 // 原始缺失、canonical F1 因缺 attempts 拒绝）。整串逐字比对，绝不前缀/通配泛化；
@@ -192,6 +202,21 @@ const R13_EXPLICIT_NP_EXCEPTION_REASON = 'scheduled-run-exception:numeric-leaf-s
 // recoveredBy=scheduled-readback-recovery）。整串逐字比对，绝不前缀/通配泛化；其它任何
 // unknown reason（含 management-identity-hydrate-failed）都不进入本支路、仍走既有严格拒绝。
 const R16_READBACK_CONVERGENCE_REASON = 'management-identity-hydrate-timeout';
+
+// R16b（2026-11-28 promo-readback-ledger）：生产二实例——原生提交成功后，管理页在提交后
+// 回读超时，runScheduledPlan 诚实返回 unknown reason
+// management-row-or-required-fields-timeout；主脑随后已用同一 recoverShopDayReadback 只读
+// 回读把同一份号耐久升格为 published-success + recoveredBy=scheduled-readback-recovery。
+// 该 reason 进入与 R16 **同一**严格只读结案支路：整串逐字比对，绝不前缀/通配泛化；
+// 结案时把条目原 reason 原样记入 convergedFrom（识别并保留真实原因），幂等重入按
+// convergedFrom 精确匹配；其它任何 unknown reason 仍走既有严格拒绝。
+const R16B_READBACK_CONVERGENCE_REASON = 'management-row-or-required-fields-timeout';
+// A failed page-size read after submission can hide an existing plan.
+// Only the same frozen confirmation and verified live row may close it.
+const R16_READBACK_CONVERGENCE_REASONS = Object.freeze([
+  R16_READBACK_CONVERGENCE_REASON, R16B_READBACK_CONVERGENCE_REASON, 'management-row-read-failed',
+]);
+const isReadbackConvergenceReason = (v) => R16_READBACK_CONVERGENCE_REASONS.includes(String(v == null ? '' : v));
 
 function sha256Hex(text) {
   return crypto.createHash('sha256').update(String(text == null ? '' : text)).digest('hex');
@@ -557,6 +582,15 @@ function createDailyRunner(o = {}) {
       try {
         if (!proof || typeof deps.currentSourceHash !== 'function') return false;
         const extras = Array.isArray(proof.sourceExtraFiles) ? proof.sourceExtraFiles : [];
+        if (proof.entryProvenanceMethod === 'prior-day-readback-closed') {
+          if (!freshEnabled()) return false;
+          const shop = liveShops().find(s => String(s.id ?? s.name) === proof.shop);
+          if (!shop || proof.publicationProof?.shop !== shop.name) return false;
+          const scope = deps.resolvePublisherPaths({ shop: shop.name, accountId: shop.accountId }, stateRoot || undefined);
+          if (scope?.ok !== true || scope.accountId !== proof.accountId || scope.paths?.stateFile !== proof.sourceStateFile
+            || scope.paths?.attemptsFile !== proof.sourceAttemptsFile
+            || JSON.stringify(scope.sourceExtraFiles) !== JSON.stringify(extras)) return false;
+        }
         const fresh = deps.currentSourceHash(proof.sourceStateFile, proof.sourceAttemptsFile, extras);
         return typeof fresh === 'string' && fresh === String(proof.sourceHash);
       } catch (_) { return false; }
@@ -572,7 +606,7 @@ function createDailyRunner(o = {}) {
   //     正常 writer schema attempts + 新鲜零消费/发布重证 + 源字节 CAS），再在排程锁内按
   //     watch-drill 既有 preparationClosed 窄映射（复制必要逻辑，不 import 值守）只把**那一条**
   //     unknown 转 preparation-stopped；成功条目与其它 unknown 原样保留，幂等；
-  //  2b) R16 已回读成功收敛：唯一 unknown reason 逐字 management-identity-hydrate-timeout，
+  //  2b) R16 已回读成功收敛：唯一未决条目的原因必须精确匹配回读失败清单，
   //     且 publisher 耐久事实（published-success active + 同 CID initial/final 双 success +
   //     日成功计划与独立发布面同一真实唯一 planId）全部证明 → 纯本地把该条收敛为
   //     success + 真实 planId（来源记为已回读恢复），绝不重放、绝不开浏览器；
@@ -758,22 +792,19 @@ function createDailyRunner(o = {}) {
       }
     }
 
-    // ── 形状 2b（R16）：唯一 unknown 且 reason 逐字 R16_READBACK_CONVERGENCE_REASON，且 publisher
-    // 侧同店/同日/同份号已被既有**只读回读恢复**耐久升格（active=published-success +
-    // recoveredBy=scheduled-readback-recovery + authorizedBy=recurring-user-policy + 同 CID
-    // initial/final 双 success + 日成功计划与独立发布面同一真实唯一 planId）→ 纯本地把**这一条**
-    // 账本条目收敛为 success + 真实 planId（来源记为已回读恢复），rec.plans 重新按 entries 计数、
-    // 状态收敛 partial 并清对应旧 error，让原 scheduler 只补剩余份数。绝不打开浏览器、绝不调用
-    // runPlan/广告接口、绝不伪造零发布、绝不重放、绝不凭外部 count/rec.plans 判成功；旧 schema
-    // 不携带 runId/CID/manifest 字段是合法的（携带则必须与耐久事实逐字一致）；任何证明不齐/
-    // 跨 CID/其它未决/源或账本漂移/锁忙一律保持原 unknown。既有零发布路径（形状 1/2/3）全部保留。
-    const readbackCandidates = Object.keys((rec0 && rec0.entries) || {}).filter((k) => {
-      const e = rec0.entries[k];
-      if (!e) return false;
-      if (e.status === 'unknown' && String(e.reason || '') === R16_READBACK_CONVERGENCE_REASON) return true;
-      // 幂等：本支路已收敛过的条目再次调用时仍进入同一支路（只读重证 + 锁内 no-op）。
-      return e.status === 'success' && e.recoveredBy === 'scheduled-readback-recovery'
-        && String(e.convergedFrom || '') === R16_READBACK_CONVERGENCE_REASON;
+    // 仅核销同店同日已通过只读回查的计划。每份计划的确认记录、计划 ID、
+    // 独立发布记录和账本必须一一对应。未决、重复或读写期间发生变化时保留原状态。
+    // 此处不访问平台、不派发。后续由排程器按实际成功数计算余量。
+    const entries = rec0?.entries || {};
+    const keys = Object.keys(entries);
+    const pendingReads = keys.filter(k => entries[k]?.status === 'unknown' && isReadbackConvergenceReason(entries[k].reason));
+    // A previously reconciled success is evidence for its own slot, never
+    // a second pending read. Only revalidate the latest slot for idempotence.
+    const lastNumber = Math.max(0, ...keys.map(k => Number(entries[k]?.planNumber ?? k)));
+    const readbackCandidates = pendingReads.length ? pendingReads : keys.filter(k => {
+      const e = entries[k];
+      return e?.status === 'success' && Number(e.planNumber ?? k) === lastNumber
+        && e.recoveredBy === 'scheduled-readback-recovery' && isReadbackConvergenceReason(e.convergedFrom);
     });
     if (readbackCandidates.length > 0) {
       if (typeof deps.resolvePublisherPaths !== 'function' || typeof deps.currentSourceHash !== 'function'
@@ -919,8 +950,9 @@ function createDailyRunner(o = {}) {
         if (le.planId != null && String(le.planId) !== String(p.planId || '')) return fail('recovery-readback-day-plan-id-mismatch:' + n);
       }
       if (!matchedCurrent) return fail('recovery-readback-day-success-missing-for-plan');
+      const byNumber = new Map(daySuccess.map(p => [Number(p.planNumber), p]));
       if (stateRaw.firstPublishedPlan != null
-        && String((stateRaw.firstPublishedPlan || {}).planId || '') !== planId) return fail('recovery-readback-first-plan-mismatch');
+        && String(stateRaw.firstPublishedPlan.planId || '') !== String(byNumber.get(1)?.planId)) return fail('recovery-readback-first-plan-mismatch');
       // ── attempts 面：同 CID initial 与 final 都必须真实存在且耐久 success；三表全量扫描，
       // 任何跨 CID/未决/失败/异日消费一律拒绝（绝不只数条数）。──
       if (!attemptsRaw || typeof attemptsRaw !== 'object' || Array.isArray(attemptsRaw)) return fail('recovery-readback-attempts-malformed');
@@ -954,23 +986,110 @@ function createDailyRunner(o = {}) {
       };
       if (!agreeIdentity(consumedTable[cid], true)) return fail('recovery-readback-initial-consumption-not-proven');
       if (!agreeIdentity(attemptsTables.finalConsumed[cid], false)) return fail('recovery-readback-final-consumption-not-proven');
+      // Earlier days still need matching completed pairs. An earlier plan
+      // today must also match its own ledger ID and manifest, exactly once.
+      const confirmedEarlier = new Map();
+      const priorRefusals = new Map();
+      // A recorded platform refusal from an older day may coexist with a
+      // later successful replacement. Never discard a bare failed attempt.
+      const priorRefusalClosed = (date, number, otherCid, init, fin) => {
+        const old = schedulerModule.loadLedger(ledgerFile).days?.[date]?.shops?.[shopId];
+        const fact = old?.platformRefusals?.[otherCid];
+        const replaced = old?.entries?.[number];
+        const original = fact?.active?.frozen;
+        if (date >= businessDate || !original || init.status !== 'failed' || fin.status !== 'failed'
+          || init.priorStatus !== 'unknown' || fin.priorStatus !== 'unknown'
+          || JSON.stringify(fact) !== JSON.stringify(init.platformRefusal)
+          || JSON.stringify(fact) !== JSON.stringify(fin.platformRefusal)
+          || !/^发布失败/.test(fact.reason) || !/^[a-f0-9]{64}$/.test(fact.sha)
+          || original.confirmationId !== otherCid || original.runId !== init.runId
+          || original.businessDate !== date || original.planNumber !== number
+          || String(original.accountId) !== String(boundAccount)
+          || !original.planName || original.manifestHash !== init.manifestHash
+          || wfMod.manifestHash(original) !== init.manifestHash
+          || !Number.isInteger(fact.scan?.total) || fact.scan.total < 0 || fact.scan.seen !== fact.scan.total
+          || !Array.isArray(fact.scan.hits) || fact.scan.hits.some(row => !Array.isArray(row) ||
+              typeof row[1] !== 'string' || row[1].includes(original.planName))
+          || replaced?.status !== 'success' || !(Date.parse(replaced.at) > Date.parse(fact.at))
+          || !/^\d{12,20}$/.test(replaced.planId)
+          || publishedStore.plans?.filter(p => p.date === date && p.planId === replaced.planId).length !== 1) return false;
+        priorRefusals.set(date, JSON.stringify(old));
+        return true;
+      };
+      const settledOther = (hCid) => {
+        const init = consumedTable[hCid];
+        const fin = attemptsTables.finalConsumed[hCid];
+        if (!init || typeof init !== 'object' || Array.isArray(init)) return false;
+        // An archived, unconfirmed prior submission remains quarantined.
+        // The publication guard validates its original frozen identity.
+        if (init.status === 'expired-unresolved') {
+          try {
+            const guard = require('./direct-draft-controller.cjs');
+            const archived = guard.loadAttemptsStore(pathsRes.paths.attemptsFile).consumed[hCid];
+            const q = archived.quarantine, old = q.active.frozen;
+            return !fin && !attemptsTables.reopenConsumed[hCid] && archived.status === init.status
+              && isRealCalendarDate(old.businessDate) && old.businessDate < businessDate
+              && isRealCalendarDate(q.date) && q.date <= businessDate
+              && old.accountId === boundAccount && old.planNumber === init.planNumber
+              && q.original.runId === old.runId && q.original.manifestHash === old.manifestHash
+              && old.runId !== frozen.runId && old.manifestHash !== manifestHash
+              && wfMod.manifestHash(old) === old.manifestHash
+              && !old.productIds.some(id => productIds.includes(String(id)));
+          } catch (_) { return false; }
+        }
+        if (!fin || typeof fin !== 'object' || Array.isArray(fin)) return false;
+        const hDate = typeof init.businessDate === 'string' ? init.businessDate : '';
+        if (!isRealCalendarDate(hDate) || hDate > String(businessDate)) return false;
+        if (!isRealCalendarDate(fin.businessDate) || fin.businessDate !== hDate) return false;
+        const hOrigin = SCHEDULED_RUN_ORIGIN_RE.exec(String(init.runId || ''));
+        if (!hOrigin || hOrigin[1] !== hDate) return false;
+        const hPlan = Number(init.planNumber);
+        if (!Number.isInteger(hPlan) || hPlan < 1 || hPlan > 10) return false;
+        const hManifest = String(init.manifestHash || '').toLowerCase();
+        if (!/^[a-f0-9]{64}$/.test(hManifest)) return false;
+        if (String(fin.runId || '') !== String(init.runId || '')) return false;
+        if (Number(fin.planNumber) !== hPlan) return false;
+        if (String(fin.manifestHash || '').toLowerCase() !== hManifest) return false;
+        if (init.accountId != null && String(init.accountId) !== String(boundAccount)) return false;
+        if (fin.accountId != null && String(fin.accountId) !== String(boundAccount)) return false;
+        if (init.status !== 'success' || fin.status !== 'success')
+          return priorRefusalClosed(hDate, hPlan, hCid, init, fin);
+        if (hDate === businessDate) {
+          const prior = byNumber.get(hPlan), logged = ledgerSuccessByPlan.get(hPlan);
+          if (hPlan >= planNo || !prior || !logged || !logged.planId || logged.planId !== prior.planId
+            || prior.manifestHash !== hManifest || hManifest === manifestHash
+            || (logged.confirmationId != null && logged.confirmationId !== hCid)
+            || (logged.runId != null && logged.runId !== init.runId)
+            || (logged.manifestHash != null && logged.manifestHash !== hManifest)
+            || (confirmedEarlier.has(hPlan) && confirmedEarlier.get(hPlan) !== hCid)) return false;
+          confirmedEarlier.set(hPlan, hCid);
+        }
+        return true;
+      };
       for (const mapName of ['consumed', 'finalConsumed', 'reopenConsumed']) {
         for (const recCid of Object.keys(attemptsTables[mapName])) {
-          if (String(recCid) !== cid) return fail('recovery-readback-cross-cid-consumption:' + mapName);
+          if (String(recCid) !== cid) {
+            if (mapName === 'reopenConsumed') return fail('recovery-readback-reopen-consumption-present');
+            if (!settledOther(recCid)) return fail('recovery-readback-cross-cid-consumption:' + mapName);
+            continue;
+          }
           if (mapName === 'reopenConsumed') return fail('recovery-readback-reopen-consumption-present');
           if (!agreeIdentity(attemptsTables[mapName][recCid], mapName === 'consumed')) {
             return fail('recovery-readback-consumption-not-sole-success:' + mapName);
           }
         }
       }
-      // ── 独立发布事实面：published-products.json 必须真实存在，且同 planId 全局唯一、
-      // 同日唯一、日期一致，冻结 30 商品 ID 全部在独立发布 IDs 中。──
+      if (confirmedEarlier.size !== daySuccess.length - 1) return fail('recovery-readback-prior-pair-missing');
+      // Every plan today must have one matching independent publication record.
       const pubPlans = Array.isArray(publishedStore.plans) ? publishedStore.plans : [];
       const sameId = pubPlans.filter((p) => String((p && p.planId) || '') === planId);
       if (sameId.length !== 1) return fail('recovery-readback-published-plan-not-unique:' + sameId.length);
       if (String((sameId[0] && sameId[0].date) || '') !== String(businessDate)) return fail('recovery-readback-published-date-mismatch');
       const sameDay = pubPlans.filter((p) => String((p && p.date) || '') === String(businessDate));
-      if (sameDay.length !== 1) return fail('recovery-readback-published-day-not-unique:' + sameDay.length);
+      const dayIds = new Set(daySuccess.map(p => String(p.planId)));
+      if (sameDay.length !== daySuccess.length || dayIds.size !== daySuccess.length ||
+          [...dayIds].some(id => !/^\d{12,20}$/.test(id) || sameDay.filter(p => String(p.planId) === id).length !== 1))
+        return fail('recovery-readback-published-day-not-unique:' + sameDay.length);
       const publishedIdSet = new Set((Array.isArray(publishedStore.publishedIds) ? publishedStore.publishedIds : []).map(String));
       if (!productIds.every((id) => publishedIdSet.has(id))) return fail('recovery-readback-published-products-missing');
       // 读证明期间源字节与账本原文都不得漂移。
@@ -989,15 +1108,18 @@ function createDailyRunner(o = {}) {
       try {
         const ledger = schedulerModule.loadLedger(ledgerFile);
         const rec = recOf(ledger);
+        for (const [date, before] of priorRefusals) {
+          if (JSON.stringify(ledger.days?.[date]?.shops?.[shopId]) !== before) return fail('recovery-readback-prior-refusal-drift');
+        }
         if (!rec || JSON.stringify(rec) !== JSON.stringify(rec0)) return fail('recovery-readback-record-drift-under-lock');
         const e = rec.entries && rec.entries[key];
         if (!e) return fail('recovery-readback-entry-missing');
         // 幂等收敛：同一条已按同一耐久事实收敛 → 只读返回，零重复写。
         if (e.status === 'success' && e.recoveredBy === 'scheduled-readback-recovery'
-          && String(e.convergedFrom || '') === R16_READBACK_CONVERGENCE_REASON && String(e.planId || '') === planId) {
+          && isReadbackConvergenceReason(e.convergedFrom) && String(e.planId || '') === planId) {
           return { ok: true, released: false, idempotent: true, planNumber: planNo, planId, reason: 'already-converged' };
         }
-        if (e.status !== 'unknown' || String(e.reason || '') !== R16_READBACK_CONVERGENCE_REASON) {
+        if (e.status !== 'unknown' || !isReadbackConvergenceReason(e.reason)) {
           return fail('recovery-readback-entry-not-applicable:' + e.status);
         }
         if (typeof schedulerModule.hasInProgress === 'function' && schedulerModule.hasInProgress(rec)) {
@@ -1010,7 +1132,9 @@ function createDailyRunner(o = {}) {
         e.confirmationId = cid;
         e.manifestHash = manifestHash;
         e.recoveredBy = 'scheduled-readback-recovery';
-        e.convergedFrom = R16_READBACK_CONVERGENCE_REASON;
+        // R16b：原 unknown reason 已保留在条目上（识别真实原因）；convergedFrom 逐字记录
+        // 同一串（此刻已通过 isReadbackConvergenceReason 精确验证），供幂等重入匹配。
+        e.convergedFrom = String(e.reason);
         e.convergedAt = new Date(nowMs()).toISOString();
         rec.plans = schedulerModule.countSuccessEntries(rec);
         const rbUnresolvedLeft = Object.keys(rec.entries).some((k2) => ['unknown', 'in-progress', 'failed'].includes(rec.entries[k2].status));
@@ -1094,9 +1218,129 @@ function createDailyRunner(o = {}) {
     return scheduler.releaseProvenRemainder(proof);
   }
 
+  // Recover before the scheduler reads external success counts. Each publisher/ledger write
+  // still takes its own existing lock. An interrupted pass can resume from the durable proof.
+  async function recoverScheduledUnknowns(onlyShop) {
+    if (!initial.value.enabled || !initial.value.autoConfirm || !freshEnabled()
+      || typeof deps.recoverPublicationReadback !== 'function' || typeof deps.resolvePublisherPaths !== 'function'
+      || typeof schedulerModule.shanghaiParts !== 'function') return;
+    const nowMs = opts.nowMs || Date.now;
+    const date = schedulerModule.shanghaiParts(nowMs()).date;
+    const ledger = schedulerModule.loadLedger(ledgerFile);
+    if (ledger.corrupt) return;
+    for (const shop of liveShops()) {
+      if (!freshEnabled() || schedulerModule.shanghaiParts(nowMs()).date !== date) break;
+      const id = String(shop.id ?? shop.name);
+      if (onlyShop != null && onlyShop !== id) continue;
+      const rec = ledger.days?.[date]?.shops?.[id];
+      if (rec?.status !== 'unknown') continue;
+      const entries = Object.values(rec.entries || {});
+      const unknowns = entries.filter(e => e?.status === 'unknown');
+      if (unknowns.length !== 1 || entries.some(e => !['success', 'unknown'].includes(e?.status))) continue;
+      const entry = unknowns[0];
+      const todayReadback = isReadbackConvergenceReason(entry.reason);
+      const priorGate = entry.reason === 'read-only-recovery-required' && entry.planNumber === 1
+        && rec.plans === 0 && entries.length === 1;
+      if (!todayReadback && !priorGate) continue;
+      let scanId;
+      let stage = 'scope';
+      const report = result => {
+        if (!result?.ok && priorGate && shop.name === '敏敏高定私服') {
+          // Diagnostic only. Never persist exception text, identifiers or DOM content.
+          try {
+            const reason = String(result?.reason || '');
+            const code = [
+              'prior-page-limit', 'prior-identity', 'prior-navigation', 'prior-pagination', 'prior-id-drift',
+              'prior-duplicate', 'prior-incomplete', 'prior-no-row', 'prior-scan-unreadable',
+              'management-row-or-required-fields-timeout', 'management-row-read-failed',
+              'management-plan-name-not-unique', 'management-account-identity-drift',
+              'recovery-shop-open-incomplete', 'live-account-identity-unverified', 'field-mismatch',
+              'status=创建失败', 'status=发布失败', 'status-unrecognized', 'plan-id-not-new',
+              'recovery-attempts-write-failed', 'recovery-final-write-failed', 'state-changed-before-recovery-persist',
+              'release-prior-readback-not-durable',
+            ].find(key => reason === key || reason.startsWith(key + ':')) || 'other';
+            const phase = ['open', 'identity', 'scope', 'row', 'persist'].includes(result?.recoveryStage)
+              ? result.recoveryStage : stage;
+            fs.appendFileSync(path.join(dataDir, 'minmin-recovery.jsonl'),
+              JSON.stringify({ at: new Date(nowMs()).toISOString(), phase, code, scanId }) + '\n', { mode: 0o600 });
+          } catch (_) { /* diagnostics cannot change the decision */ }
+        }
+        if (!result?.ok) onLog('warn', 'scheduled-readback-recovery ' + id + ' ' + (result?.reason || 'unconfirmed'));
+      };
+      try {
+        const scoped = deps.resolvePublisherPaths({ shop: shop.name, accountId: shop.accountId }, stateRoot || undefined);
+        if (scoped?.ok !== true || !scoped.paths || !/^\d{6,24}$/.test(String(scoped.accountId || ''))) {
+          report(scoped);
+          continue;
+        }
+        const shopLike = { shop: shop.name, accountId: String(scoped.accountId) };
+        const raw = JSON.parse(fs.readFileSync(scoped.paths.stateFile, 'utf8'));
+        const active = raw?.active;
+        const frozen = active?.frozen;
+        const sourceDate = raw?.businessDate;
+        if (!isRealCalendarDate(sourceDate) || (todayReadback ? sourceDate !== date : sourceDate >= date)) {
+          report({ reason: 'scheduled-readback-source-date-mismatch' });
+          continue;
+        }
+        if (active?.status === 'publish-unknown') {
+          const priorInitialOnly = priorGate && active.reason === 'unknown-or-new-final-dialog' && active.planNumber === 1;
+          if ((!isReadbackConvergenceReason(active.reason) && !priorInitialOnly) || !frozen || (todayReadback &&
+            (active.reason !== entry.reason || Number(frozen.planNumber) !== entry.planNumber
+              || (entry.runId != null && entry.runId !== frozen.runId)
+              || (entry.confirmationId != null && entry.confirmationId !== frozen.confirmationId)
+              || (entry.manifestHash != null && entry.manifestHash !== frozen.manifestHash)))) {
+            report({ reason: 'scheduled-readback-source-not-eligible:' + String(active.reason || '') });
+            continue;
+          }
+          stage = 'readback';
+          const result = await deps.recoverPublicationReadback(shopLike, sourceDate, {
+            projectRoot: adapterRoot, loadConfig: loadConfigView, headless: true, openShop, nowMs, ...stateOverride,
+            ...(priorInitialOnly && shop.name === '敏敏高定私服' ? {
+              onPriorScan(record) {
+                try {
+                  scanId = record.scanId;
+                  fs.appendFileSync(path.join(dataDir, 'minmin-same-scan.jsonl'),
+                    JSON.stringify(record) + '\n', { mode: 0o600 });
+                } catch (_) { /* best effort, independent of recovery */ }
+              },
+            } : {}),
+            expectedReadback: {
+              reason: active.reason, planNumber: Number(frozen.planNumber),
+              confirmationId: frozen.confirmationId, manifestHash: frozen.manifestHash,
+            },
+          });
+          if (result?.ok !== true || result.status !== 'recovered') {
+            report({ reason: result?.reason, recoveryStage: result?.recoveryStage });
+            continue;
+          }
+        }
+        const current = currentShopProvider(shop.name);
+        if (!freshEnabled() || schedulerModule.shanghaiParts(nowMs()).date !== date
+          || current.deleted === true || current.missing || current.unreadable
+          || String(current.id ?? current.name) !== id
+          || String(current.accountId ?? '') !== String(shop.accountId ?? '')) continue;
+        if (todayReadback) {
+          report(await recoverShopDay(id, date));
+        } else if (typeof deps.proveSchedulerRelease === 'function') {
+          stage = 'release';
+          const release = deps.proveSchedulerRelease(ledgerFile, scoped.paths, {
+            businessDate: date, shop: id, publisherShop: shop.name, planNumber: 1, accountId: shopLike.accountId,
+            sourceExtraFiles: scoped.sourceExtraFiles,
+          });
+          report(release?.ok ? scheduler.releaseProvenRemainder(release.proof) : release);
+        }
+      } catch (error) {
+        report({ reason: error?.code || error?.message || 'scheduled-readback-recovery-error' });
+      }
+    }
+  }
+
   return {
     scheduler,
-    tick: () => scheduler.tick(),
+    tick: async () => {
+      if (!opts.retryOnly) await recoverScheduledUnknowns();
+      return scheduler.tick();
+    },
     ledgerFile,
     configFile,
     adapterRoot,
@@ -1104,6 +1348,7 @@ function createDailyRunner(o = {}) {
     stateRoot: stateRoot || null,
     schedulerPath,
     recoverShopDay,
+    recoverScheduledUnknowns,
   };
 }
 

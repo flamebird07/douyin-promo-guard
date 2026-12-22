@@ -1,4 +1,5 @@
 'use strict';
+const { createPlanPager } = require('./plan-pagination');
 
 /**
  * 乘方只读读取与暂停原语 v1（覆盖范围：乘方 = 全店托管 + 商品自选）。
@@ -748,7 +749,7 @@ function openChengfangPageSizeSelectInPage() {
   }
   const sel = document.querySelector('.ovui-page-select .ovui-select__input, .ovui-page-select, [data-e2e*="pagination_group_select"]');
   if (!sel) return { opened: false, reason: '未找到每页条数下拉' };
-  const clickable = sel.closest('.ovui-select, [class*="select"]') || sel;
+  const clickable = sel.querySelector('input.ovui-select__input') || sel;
   clickable.click();
   return { opened: true, ui: 'legacy' };
 }
@@ -756,7 +757,7 @@ function openChengfangPageSizeSelectInPage() {
 /** 选择每页条数选项（如"100条/页"）。 */
 function pickChengfangPageSizeInPage(text) {
   const opts = [...document.querySelectorAll('.ovui-option, .aurora-qc-select-item-option, .aurora-qc-select-item')];
-  const target = opts.find((o) => (o.textContent || '').replace(/\s+/g, '').includes(text));
+  const target = opts.find(o => o.getClientRects().length && (o.textContent || '').replace(/\s+/g, '') === text);
   if (!target) {
     return { picked: false, available: opts.map((o) => (o.textContent || '').trim()).slice(0, 10) };
   }
@@ -2966,6 +2967,29 @@ function createChengfangController(p) {
     return { submitted: true, kind: wantKind, count: r.count == null ? dlg.count : r.count };
   };
 
+  const pager = createPlanPager({
+    sleep,
+    timeoutMs: p.paginationTimeoutMs,
+    read: async page => {
+      const [pagination, data] = await Promise.all([
+        page.evaluate(collectChengfangPaginationInPage), page.evaluate(collectChengfangRowsInPage),
+      ]);
+      return { pagination, rows: data.rows };
+    },
+    first: page => page.evaluate(clickChengfangFirstPageInPage),
+    next: page => page.evaluate(clickChengfangNextPageInPage),
+    resize: async page => {
+      const opened = await page.evaluate(openChengfangPageSizeSelectInPage);
+      if (!opened?.opened) throw new DataGuardError('打开每页条数下拉失败');
+      // Wait for the menu without dispatching more clicks.
+      await page.waitForFunction(() => Array.from(document.querySelectorAll(
+        '.ovui-option, .aurora-qc-select-item-option, .aurora-qc-select-item'
+      )).some(o => o.getClientRects().length && o.textContent.replace(/\s+/g, '') === '100条/页'), null, { timeout: 5000 });
+      const picked = await page.evaluate(pickChengfangPageSizeInPage, '100条/页');
+      if (!picked?.picked) throw new DataGuardError('未找到每页 100 条选项');
+    },
+  });
+
   return {
     connected: true,
     source: 'promo-page',
@@ -3009,6 +3033,7 @@ function createChengfangController(p) {
         throw new DataGuardError(`切换子标签"${tab}"失败：${(r && r.reason) || '未找到目标标签'}`);
       }
       await sleep(tabWaitMs);
+      return r;
     },
 
     /**
@@ -3056,6 +3081,14 @@ function createChengfangController(p) {
         return { refreshed: true, ui: 'aurora', pageSize, warning: `刷新后重设每页条数未成功：${e.reason || e.message}` };
       }
       return { refreshed: true, ui: 'aurora', pageSize };
+    },
+
+    async preparePlanList({ page, tab }) {
+      return pager.start(page, tab);
+    },
+
+    async advancePlanList({ page }) {
+      return pager.advance(page);
     },
 
     async switchPageSize({ page, size }) {

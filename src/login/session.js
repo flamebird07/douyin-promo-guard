@@ -327,7 +327,7 @@ function createDefaultCandidateVerifier(loginCfg, opts = {}) {
         settleSleep: opts.verifySleep,
       };
       // 有界被动收敛（实测约 30s 落首页）：中转期绝不判失效；到上界仍非首页才如实分类。
-      const settled = await waitForDoudianHomepageSettled(page, settleOpts);
+      const settled = await waitForDoudianHomepageSettled(page, { ...settleOpts, expectedShopNames: p.expectedShopNames });
       const pacing = settlePacing(settleOpts);
       const identityMs = sanitizePositiveMs(opts.verifyMaxWaitMs, DEFAULT_VERIFY_IDENTITY_WAIT_MS);
       // 已落在任一受信任身份页（首页收敛成功，或直接落在账户中心等受支持路径）才给

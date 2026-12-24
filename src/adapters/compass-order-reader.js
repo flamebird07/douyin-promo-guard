@@ -32,7 +32,7 @@ const { launchExecutableOption } = require('../login/browser-launch'); // MAC-1�
 const { AuthError, DataGuardError } = require('../lib/errors');
 const { parseIntegerCount } = require('../lib/money');
 const { shanghaiDate, shanghaiMs } = require('../lib/time');
-const { resolveCookieFile, restoreDutyWorkCopy } = require('../login/session');
+const { resolveCookieFile, restoreDutyWorkCopy, shopNamesOf } = require('../login/session');
 const { buildAuthFailureSuffix } = require('../login/auth-failure-text');
 const { fingerprintFile } = require('../login/cookie-writeback');
 // R87：关闭前罗盘会话收尾检查点（同 context 严格语义店名 + 目标文件名绑定 + 既有写入器 CAS）。
@@ -602,7 +602,7 @@ function createCompassOrderReader(p) {
           const pg = await ctx.newPage();
           await openDoudianHomepage(pg);
           await pg.waitForTimeout(6000);
-          const settled = await waitForDoudianHomepageSettled(pg, p);
+          const settled = await waitForDoudianHomepageSettled(pg, { ...p, homeShopId: shopCfg.id, expectedShopNames: shopNamesOf(shopCfg) });
           return { ctx, pg, settled };
         } catch (e) {
           try { await ctx.close(); } catch (_) { /* 关闭失败不掩盖原始错误 */ }
@@ -670,7 +670,7 @@ function createCompassOrderReader(p) {
       sessionCtx = context;
       if (fail) {
         if (fail.kind === 'page-closed') {
-          throw new DataGuardError(`抖店主页面在自动登录收敛期内被关闭（最后地址 ${sess.settled.url || '未知'}）；按导航事实处理，需人工核实`);
+          throw new DataGuardError(`抖店主页面在自动登录收敛期内被关闭；按导航事实处理，需人工核实`);
         }
         if (fail.kind === 'login') {
           // fix3：全候选不可用且对照店 checkLogin 已排除误判 → auth 结案。fix3-four
@@ -685,14 +685,14 @@ function createCompassOrderReader(p) {
           });
           const restoreNote = fail.restore ? suffix.restoreNote : '';
           const tail = suffix.tail;
-          const authErr = new AuthError(`登录失效：抖店页面在 ${sess.settled.attempts} 次有界收敛（上限 ${Math.round(sanitizePositiveMs(p.settleTimeoutMs, DEFAULT_SETTLE_TIMEOUT_MS) / 1000)}s）后仍命中登录页地址或可见登录控件/表单（当前 ${page.url()}）${tail}${restoreNote}`);
+          const authErr = new AuthError(`登录失效：抖店页面在 ${sess.settled.attempts} 次有界收敛（上限 ${Math.round(sanitizePositiveMs(p.settleTimeoutMs, DEFAULT_SETTLE_TIMEOUT_MS) / 1000)}s）后仍命中登录页地址或可见登录控件/表单（${sess.settled.hint}）${tail}${restoreNote}`);
           if (fail.restore && fail.restore.policy === 'fix3-four') {
             // 即使未结案也随错误交付证据包，供值守审计与人工复核。
             authErr.authClosure = { authClosedOut: fail.restore.authClosedOut === true, evidence: fail.restore.evidence || null };
           }
           throw authErr;
         }
-        throw new DataGuardError(`抖店主页面在有界自动登录收敛期内未到达首页（${sess.settled.attempts} 次探测，当前 ${sess.settled.url || page.url()}）；未见登录正证据，按导航事实处理，需人工核实`);
+        throw new DataGuardError(`抖店主页面在有界自动登录收敛期内未到达首页就绪条件（${sess.settled.attempts} 次探测，${sess.settled.hint}）；未见登录正证据，按导航事实处理，需人工核实`);
       }
 
       // 2) 点击"成交订单数"文字入口；处理新标签页或当前页跳转

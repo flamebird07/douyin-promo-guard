@@ -398,7 +398,7 @@ function createCheckpointCandidateVerifier(p = {}) {
         settleNowFn: p.nowFn,
         settleSleep: sleepFn,
       };
-      const settled = await waitForDoudianHomepageSettled(page, settleOpts);
+      const settled = await waitForDoudianHomepageSettled(page, { ...settleOpts, expectedShopNames: expectedNames });
       const pacing = settlePacing(settleOpts);
       const identityMs = sanitizePositiveMs(p.maxWaitMs, DEFAULT_VERIFY_IDENTITY_WAIT_MS);
       // 已落在任一受信任身份页（首页收敛成功，或直接落在账户中心等受支持路径）才给

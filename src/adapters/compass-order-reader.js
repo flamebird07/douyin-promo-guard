@@ -685,7 +685,7 @@ function createCompassOrderReader(p) {
           });
           const restoreNote = fail.restore ? suffix.restoreNote : '';
           const tail = suffix.tail;
-          const authErr = new AuthError(`登录失效：抖店页面在 ${sess.settled.attempts} 次有界收敛（上限 ${Math.round(sanitizePositiveMs(p.settleTimeoutMs, DEFAULT_SETTLE_TIMEOUT_MS) / 1000)}s）后仍命中登录页地址或可见登录控件/表单（${sess.settled.hint}）${tail}${restoreNote}`);
+          const authErr = new AuthError(`登录失效：抖店页面在 ${sess.settled.attempts} 次有界收敛（上限 ${Math.round(sanitizePositiveMs(p.settleTimeoutMs, DEFAULT_SETTLE_TIMEOUT_MS) / 1000)}s）后仍命中登录页地址或可见登录控件/表单（当前 ${sess.settled.hint}）${tail}${restoreNote}`);
           if (fail.restore && fail.restore.policy === 'fix3-four') {
             // 即使未结案也随错误交付证据包，供值守审计与人工复核。
             authErr.authClosure = { authClosedOut: fail.restore.authClosedOut === true, evidence: fail.restore.evidence || null };

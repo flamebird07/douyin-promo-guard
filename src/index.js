@@ -30,6 +30,7 @@
 
 const path = require('path');
 const { loadConfig, PROJECT_ROOT } = require('./config');
+const { createGlobalBrowserLock } = require('./engine/global-browser-lock');
 const { Monitor } = require('./engine/monitor');
 const { createUiServer } = require('./ui/server');
 const { loadShopCookieMeta } = require('./login/session');
@@ -82,7 +83,7 @@ async function cmdServe() {
   // plan-publisher/daily-plan-runner.cjs --run（独立进程+账本锁；发布默认停在人工确认；
   // daily-plan-config.json 未启用则不触发——fail-closed，与 Windows 生产同语义）。
   const onPlanRefill = createPlanRefillHook({ projectRoot: PROJECT_ROOT });
-  const monitor = new Monitor(cfg, null, { onPollComplete: onPlanRefill });
+  const monitor = new Monitor(cfg, null, { globalBrowserLock: createGlobalBrowserLock(), onPollComplete: onPlanRefill });
   // 每日开启调度独立于值守，实际执行仍检查 realMode、enableEnabled 和时间窗。
   const startEnableSchedulerAuto = () => {
     try {
@@ -141,7 +142,7 @@ async function cmdServe() {
 
 async function cmdPoll() {
   const cfg = loadConfig();
-  const monitor = new Monitor(cfg);
+  const monitor = new Monitor(cfg, null, { globalBrowserLock: createGlobalBrowserLock() });
   const r = await monitor.pollOnce('cli');
   console.log(JSON.stringify(r, null, 2));
 }

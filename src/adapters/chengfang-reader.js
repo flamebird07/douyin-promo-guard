@@ -2638,6 +2638,7 @@ async function openChengfangShop(p) {
           shopCfg: p.shopCfg, audit,
         });
       } catch (e) {
+        require('../engine/cleanup-scope').unproven();
         cookieCheckpoint = { saved: false, skipped: true, reason: `会话检查点异常（不影响本次打开结果）: ${(e && e.message) || e}` };
       }
       // checkpoint 是恢复交回前最后一个长 await：页面在等待期间仍可能换身份/换页/
@@ -2838,6 +2839,7 @@ async function openChengfangShop(p) {
       cookieCheckpoint = await runCheckpoint({ context, cookieSession, target, shopCfg: p.shopCfg, audit: p.audit,
         ...chengfangCheckpointVerifyArgs(cookieSession) });
     } catch (e) {
+      require('../engine/cleanup-scope').unproven();
       cookieCheckpoint = { saved: false, skipped: true, reason: `会话检查点异常（不影响本次打开结果）: ${(e && e.message) || e}` };
     }
     if (readOnlyEmpty) {
@@ -2861,7 +2863,7 @@ async function openChengfangShop(p) {
         context, cookieSession, target, shopCfg: p.shopCfg, audit: p.audit,
         ...chengfangCheckpointVerifyArgs(cookieSession),
       });
-    } catch (_) { /* 检查点失败不得影响原始错误的如实传播 */ }
+    } catch (_) { require('../engine/cleanup-scope').unproven(); }
     // 关闭仍走 closeBrowser（保留其 Cookie 收尾语义）；它吞掉 browser.close 的拒绝，
     // 故关闭是否真实成功必须以独立事实核对后挂到原错误上，供 Monitor 决定能否重读。
     try {

@@ -691,6 +691,7 @@ function createWatchDrill(opts = {}) {
     }
 
     const monitor = new Monitor(cfgResult, opts.adapters || null, {
+      globalBrowserLock: promo('src/engine/global-browser-lock.js').createGlobalBrowserLock(),
       dataDir: opts.dataDir || path.join(PROMO_GUARD_DIR, 'data'),
       nowFn: opts.nowFn || undefined,
       delayFn: opts.delayFn || undefined,

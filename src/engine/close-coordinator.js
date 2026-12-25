@@ -34,6 +34,7 @@ class WholeShopCloseCoordinator {
    */
   constructor(p) {
     this.reader = p.reader;
+    this.onPair = p.onPair;
     this.controller = p.controller;
     this.config = p.config;
     this.now = p.now || Date.now;
@@ -58,14 +59,36 @@ class WholeShopCloseCoordinator {
     return summary;
   }
 
+  // Same validation as patrol, without evaluating thresholds or dispatching actions.
+  async readVerifiedPair(shopCfg, signal) {
+    signal?.throwIfAborted();
+    const cost = await this._readVerifiedSummary('cost', shopCfg);
+    signal?.throwIfAborted();
+    const orders = await this._readVerifiedSummary('orders', shopCfg);
+    signal?.throwIfAborted();
+    guard.checkSameShopAndDate(cost, orders);
+
+    return { cost, orders };
+  }
+
   /**
    * 读取费用+订单（零订单与正单同一公式，不做零单专用重读），通过后做规则判断。
    * @returns {{ok:true, cost, orders, evaluation, rechecked:number}} 或 {ok:false, blocked, reason}
    */
   async readAndEvaluate(shopCfg) {
-    const cost = await this._readVerifiedSummary('cost', shopCfg);
-    let orders = await this._readVerifiedSummary('orders', shopCfg);
-    guard.checkSameShopAndDate(cost, orders);
+    const notify = pair => {
+      try { Promise.resolve(this.onPair?.(pair && { cost: { ...pair.cost }, orders: { ...pair.orders } })).catch(() => {}); }
+      catch (_) { /* display failures must never change a decision or replace the read error */ }
+    };
+    let pair;
+    try {
+      pair = await this.readVerifiedPair(shopCfg);
+    } catch (error) {
+      notify(null);
+      throw error;
+    }
+    notify(pair);
+    const { cost, orders } = pair;
 
     // 客户 2026-10-27 修正：0 单有消耗也正常，零订单与正单同一公式判定；
     // 不再对零单做专用重读/阻断（rechecked 恒为 0，仅为旧调用方字段兼容保留）。

@@ -1,5 +1,7 @@
 'use strict';
 
+const { watchDisplayBrowser, closeDisplayBrowser } = require('./display-browser');
+
 /**
  * 巨量千川只读读取器 v2（第五轮重构）。
  *
@@ -1036,7 +1038,7 @@ async function ensureQianchuanAccountView(target, shopCfg, opts = {}) {
           // 2026-11-21 浮窗证据捕获：点击超时（用户实测：千川首页有带「跳过」的浮窗挡按钮）
           // 时，dump 可信首页上的浮层候选与「跳过」控件身份到 plan-publisher/overlay-diag.log
           // （只读探针，零点击）——人工据此判断浮窗类型并决定是否加入白名单。绝不盲点未知浮窗。
-          if (error && error.name === 'TimeoutError') {
+          if (!opts.displayOnly && error && error.name === 'TimeoutError') {
             try {
               const { handleChengfangOverlayInPage: overlayProbe } = require('./chengfang-reader');
               const diag = await target.evaluate(overlayProbe, { click: false }).catch(e => ({ probeError: String((e && e.message) || e).slice(0, 120) }));
@@ -1171,6 +1173,7 @@ async function openQianchuanHome(loginCfg, shopCfg, opts = {}) {
       startFingerprint: fingerprintFile(resolved.path),
     };
     browser = await launchShopBrowser();
+    watchDisplayBrowser(browser, opts.signal);
     // AD-COOKIE-FOUR-TIER-20261019-F1：会话打开收口（含恢复成功后的有界一次重试）。
     const openFxgSession = async () => {
       const ctx = await browser.newContext({ viewport: { width: 1920, height: 1080 }, timezoneId: 'Asia/Shanghai' });
@@ -1241,7 +1244,7 @@ async function openQianchuanHome(loginCfg, shopCfg, opts = {}) {
         return { ok: false, reason: '恢复链异常（未回显可能含凭据的异常详情）' };
       }
     };
-    if (fail && fail.kind === 'login' && opts.restoreOnAuthFailure !== false) {
+    if (fail && fail.kind === 'login' && !opts.displayOnly && opts.restoreOnAuthFailure !== false) {
       await sess.ctx.close();
       // 候选切换前先关闭当前店铺浏览器进程（不能带着旧 Cookie 进程活着等候选验证）；
       // 关闭未获证明 → 阻断恢复（绝不重叠会话/绝不带旧进程继续）。
@@ -1331,7 +1334,7 @@ async function openQianchuanHome(loginCfg, shopCfg, opts = {}) {
         const reconfirm = await collectLoginExpiryEvidence(reached.target);
         const positive = reconfirm.loginUrl || reconfirm.loginControlVisible
           || reconfirm.loginFormVisible || reconfirm.loginDialogVisible;
-        if (!positive || opts.restoreOnAuthFailure === false || restoreUsed) { qcFailure = e; break; }
+        if (!positive || opts.displayOnly || opts.restoreOnAuthFailure === false || restoreUsed) { qcFailure = e; break; }
         // 旧上下文必须先被证明关闭：close 抛错或页面仍报告未关闭 → 阻断恢复重开。
         let closedOk = true;
         try { await sess.ctx.close(); } catch (_) { closedOk = false; }
@@ -1420,7 +1423,7 @@ async function openQianchuanHome(loginCfg, shopCfg, opts = {}) {
     // 供 closeBrowser 在关闭前以**当前时刻事实**（同 context + 严格可信 URL + 新鲜语义身份）
     // 再保存一次。管理/发布/发现共用 closeBrowser 均走同一检查；未知/非受支持页面由检查点自身
     // 安全跳过。登记失败不影响本次打开结果；绝不 monkeypatch browser.close、不引入全局服务。
-    try {
+    if (!opts.displayOnly) try {
       const runFinalize = opts.sessionCheckpoint || checkpointQianchuanSessionCookies;
       browserFinalizers.set(browser, {
         // D5G：收尾检查点的写前候选验证必须经**候选专用独立浏览器工厂**（每个候选
@@ -1446,7 +1449,7 @@ async function openQianchuanHome(loginCfg, shopCfg, opts = {}) {
     // browser 已创建时同理走收口句柄（真实连接状态判定），不由本函数标记。
     if (e && typeof e === 'object') attestFromLauncherScope(launchScope, e);
     // 任意初始化失败：关闭本次创建的浏览器，再抛出原始错误
-    if (browser) await browser.close().catch(() => {});
+    if (browser) await closeDisplayBrowser(browser);
     throw e;
   }
 }
@@ -1461,24 +1464,29 @@ async function openQianchuanHome(loginCfg, shopCfg, opts = {}) {
  */
 const browserFinalizers = new WeakMap();
 
+// A status read must retain ownership until any already-started finalizer
+// and the actual close finish. Do not initiate a new checkpoint on a read.
+async function closeReadBrowser(browser) {
+  const entry = browserFinalizers.get(browser);
+  if (!entry) return browser.close();
+  if (!entry.promise) entry.promise = Promise.resolve().then(() => browser.close());
+  await entry.promise;
+}
+
 async function closeBrowser(browser) {
-  if (browser && typeof browser === 'object') {
-    const entry = browserFinalizers.get(browser);
-    if (entry) {
-      let p = entry.promise;
-      if (!p) {
-        p = (async () => {
-          // 收尾保存失败/异常绝不阻止正常关闭，也不改变已确认的业务结果。
-          try { await entry.finalize(); } catch (_) { /* ignore */ }
-          await browser.close().catch(() => {});
-        })();
-        entry.promise = p;
-      }
-      await p;
-      return;
-    }
+  const entry = browser && browserFinalizers.get(browser);
+  if (!entry) {
+    await browser.close().catch(() => require('../engine/cleanup-scope').unproven());
+    return;
   }
-  await browser.close().catch(() => {});
+  if (!entry.promise) {
+    entry.promise = Promise.resolve().then(async () => {
+      try { await entry.finalize(); } catch (_) { require('../engine/cleanup-scope').unproven(); }
+      await browser.close();
+    });
+  }
+  // Existing non-status callers keep best-effort semantics.
+  await entry.promise.catch(() => require('../engine/cleanup-scope').unproven());
 }
 
 /** 读取千川头部账户 ID 与账户名。 */
@@ -1598,7 +1606,7 @@ function createQianchuanCostReader(p) {
         const { period, scope, cardText, parsed, updatedAtRaw, breakdown } = ready;
         const pageUpdatedAt = normalizeQcUpdatedAt(updatedAtRaw || '', nowFn());
 
-        try {
+        if (!p.displayOnly) try {
           if (!fs.existsSync(evidenceDir)) fs.mkdirSync(evidenceDir, { recursive: true });
           await target.screenshot({ path: path.join(evidenceDir, `qc-cost-${Date.now()}.png`), timeout: 8000 });
         } catch (_) { /* 不阻塞 */ }
@@ -1630,7 +1638,7 @@ function createQianchuanCostReader(p) {
           },
         };
       } finally {
-        await closeBrowser(browser);
+        await closeDisplayBrowser(browser, closeBrowser);
       }
     },
   };
@@ -2075,7 +2083,7 @@ module.exports = {
   openQianchuanHome,
   ensureQianchuanAccountView,
   readQianchuanAccountViewInPage,
-  closeBrowser,
+  closeBrowser, closeReadBrowser,
   readQianchuanAccountId,
   extractConsumeCentsFromCardText,
   verifyStatPeriod,

@@ -1,5 +1,7 @@
 'use strict';
 
+const { watchDisplayBrowser, closeDisplayBrowser } = require('./display-browser');
+
 /**
  * 电商罗盘"经营概况"订单只读读取器（第三轮接入，真实页面证据建立）。
  *
@@ -451,7 +453,7 @@ function createCompassOrderReader(p) {
   const headless = p.headless !== false;
   const evidenceDir = p.evidenceDir || path.join(__dirname, '..', '..', 'evidence');
   // 卡点诊断（2026-11-27）：显式传入 orderDiagLog 才启用——离线注入测试零落盘、零额外等待。
-  const orderDiagLog = typeof p.orderDiagLog === 'string' && p.orderDiagLog ? p.orderDiagLog : null;
+  const orderDiagLog = !p.displayOnly && typeof p.orderDiagLog === 'string' && p.orderDiagLog ? p.orderDiagLog : null;
   const stuckObserveMs = orderDiagLog ? sanitizePositiveMs(p.orderStuckObserveMs, 0) : 0;
   const PROBE_ARGS = { uuid: 'pay_cnt', label: ORDER_LABEL, overview: OVERVIEW_TITLE };
 
@@ -587,6 +589,7 @@ function createCompassOrderReader(p) {
     let context = null;
     let page = null;
     try {
+      watchDisplayBrowser(browser, p.signal);
       // AD-COOKIE-FOUR-TIER-20261019-F1：会话打开收口（含恢复成功后的有界一次重试）。
       // 1) 抖店主页面（入口），核验登录态（R53：复用 R51 有界自动 SSO 收敛）。
       //    根证：有效 Cookie 装入全新浏览器后先停在 /login/common 中转，~30s 才落首页；
@@ -623,7 +626,7 @@ function createCompassOrderReader(p) {
       // 值守工作副本当前字节排除（刚在本浏览器失败）→ 恢复副本 → 匹配店铺最近原始快照；
       // 候选独立新上下文验证通过才冻结基线 CAS 提升；成功重试一次；全部失败如实保留
       // AuthError，不盲覆盖、不跨店、不循环（p.restoreOnAuthFailure===false 关闭）。
-      if (fail && fail.kind === 'login' && p.restoreOnAuthFailure !== false) {
+      if (fail && fail.kind === 'login' && !p.displayOnly && p.restoreOnAuthFailure !== false) {
         await sess.ctx.close();
         // 候选切换前先关闭当前店铺浏览器进程（不能带着旧 Cookie 进程活着等候选验证）；
         // 关闭未获证明 → 阻断恢复（绝不重叠会话/绝不带旧进程继续）。
@@ -826,7 +829,7 @@ function createCompassOrderReader(p) {
       if (!ident.ok) throw new AuthError(ident.reason);
 
       // 6) 证据截图（尽力而为，不阻塞）
-      try {
+      if (!p.displayOnly) try {
         if (!fs.existsSync(evidenceDir)) fs.mkdirSync(evidenceDir, { recursive: true });
         await target.screenshot({ path: path.join(evidenceDir, `order-read-${startedAt}.png`), timeout: 8000 });
       } catch (_) { /* 截图失败不影响读取 */ }
@@ -868,17 +871,17 @@ function createCompassOrderReader(p) {
       // （同 context + 可信 /shop 页 + 唯一可见 [class*=userName] 店名 + 目标文件名绑定），
       // 成立时才经既有授权写入器回写刷新 Cookie。任何跳过/异常都只如实记录，绝不掩盖原始
       // 读取结果或原始异常、绝不把跳过标成 Cookie 过期；无身份/登录/foreign/关闭页即零写。
-      try {
-        await checkpointCompassSessionCookies({
+      if (!p.displayOnly) try {
+        await (p.sessionCheckpoint || checkpointCompassSessionCookies)({
           context: sessionCtx,
           cookieSession,
           target: sessionTarget,
           shopCfg,
           audit: p.audit,
         });
-      } catch (_) { /* 收尾保存失败不得阻止关闭，也不改变已确认的业务结果 */ }
+      } catch (_) { require('../engine/cleanup-scope').unproven(); }
       // 恢复失败路径中浏览器可能已因候选切换被证明关闭并置空：不为 null 才需要收口。
-      if (browser) await browser.close().catch(() => {});
+      if (browser) await closeDisplayBrowser(browser);
     }
   }
 

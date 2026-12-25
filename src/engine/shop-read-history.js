@@ -3,6 +3,8 @@
 const fs = require('node:fs');
 const log = require('../lib/log');
 
+// Legacy poll records have only an audit stamp, not a measured read completion.
+const legacySuccess = new WeakSet();
 const AUDIT_TAIL_BYTES = 2 * 1024 * 1024;
 
 function rememberShopRead(history, event) {
@@ -19,6 +21,7 @@ function rememberShopRead(history, event) {
     const message = log.sanitize(String(reason || '读取失败')).split(/\r?\n/, 1)[0];
     next.lastFailure = { at: stamp, reason: message.slice(0, 240), requiresLogin: requiresLogin === true };
   }
+  if (ok && stamp === next.lastSuccessAt ? event.legacy : legacySuccess.has(prior)) legacySuccess.add(next);
   history.set(shopId, next);
 }
 
@@ -46,7 +49,7 @@ function loadShopReadHistory(file) {
       } else if (structuredShops.has(shopId)) {
         continue;
       } else if ((kind === 'poll' && status === 'ok') || (kind === 'shop-refresh' && entry.ok !== false)) {
-        rememberShopRead(history, { shopId, at: ts, ok: true });
+        rememberShopRead(history, { shopId, at: ts, ok: true, legacy: true });
       } else if ((kind === 'poll' && status === 'stopped') || (kind === 'shop-refresh' && entry.ok === false)) {
         // 旧审计未保存登录结论，历史错误只作展示。
         rememberShopRead(history, { shopId, at: ts, ok: false, reason });
@@ -60,4 +63,4 @@ function loadShopReadHistory(file) {
   return history;
 }
 
-module.exports = { loadShopReadHistory, rememberShopRead };
+module.exports = { loadShopReadHistory, rememberShopRead, isLegacySuccess: record => legacySuccess.has(record) };

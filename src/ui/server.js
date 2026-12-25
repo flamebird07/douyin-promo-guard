@@ -165,6 +165,7 @@ const HTML = `<!DOCTYPE html>
   details { margin-top: 16px; }
   summary { cursor:pointer; font-size:13px; color:#555; }
   pre { background:#fff; padding:8px; border:1px solid #ddd; white-space:pre-wrap; font-size:12px; max-height:200px; overflow:auto; }
+.pending-time { color:#875600; font-weight:600 }
 </style>
 </head>
 <body>
@@ -179,6 +180,7 @@ const HTML = `<!DOCTYPE html>
   <button id="btn-rediscover" class="ghost" title="重新扫描 Cookie 目录（项目 cookies/ 与 login.cookieSourceDir），把已有 Cookie 文件补录为店铺">扫描已有 Cookie</button>
   <span class="muted">批量作用于下方全部未删除店铺的超额巡查；<b>不影响</b>独立的每日 <span id="firstCheck"></span> 首查开启任务 · 立即更新只读，不触发广告开关 · 推广广告控制仅抖店</span>
 </div>
+<div id="sched" class="muted" style="margin:8px 0;"></div>
 <div id="msg" class="muted"></div>
 
 <h2 style="font-size:15px;border-left:4px solid #4a7;padding-left:8px;">店铺列表</h2>
@@ -205,8 +207,7 @@ const HTML = `<!DOCTYPE html>
 </table>
 
 <details>
-  <summary>更多：调度摘要 / 最近错误（已压缩事件、批次、过程明细）</summary>
-  <div id="sched" class="muted" style="margin:8px 0;"></div>
+  <summary>更多：最近错误（已压缩事件、批次、过程明细）</summary>
   <div id="errors" class="muted"></div>
 </details>
 
@@ -255,7 +256,10 @@ function feeRatio(costCents, orders) {
 async function api(p, method, body) {
   var o = { method: method || 'GET', headers: { 'Content-Type': 'application/json' } };
   if (body) o.body = JSON.stringify(body);
+  if (method == null || method === 'GET') o.cache = 'no-store';
+  if (p === '/api/status' && typeof AbortSignal !== 'undefined' && AbortSignal.timeout) o.signal = AbortSignal.timeout(12000);
   var r = await fetch(p, o);
+  if (p === '/api/status' && r.ok === false) throw new Error('HTTP ' + r.status);
   return r.json();
 }
 function showMsg(m, cls) {
@@ -340,7 +344,21 @@ async function doDeleteShop(id, name) {
   refresh();
 }
 
-function renderShops(rows) {
+function stamp(cell, label, at, stale, source) {
+  var note = document.createElement('div');
+  note.className = !at ? 'pending-time' : stale ? 'bad' : 'muted';
+  note.style.cssText = 'font-size:11px;min-width:98px;margin-top:4px';
+  note.textContent = (!at ? '待更新 · ' : stale ? '过期 · ' : '') + label + (at ? fmtTime(at) : '未知');
+  cell.appendChild(note);
+  if (source !== undefined) {
+    var platform = document.createElement('div');
+    platform.className = 'muted';
+    platform.style.fontSize = '11px';
+    platform.textContent = '源更新 ' + (source ? String(source).split('（')[0] : '未知');
+    cell.appendChild(platform);
+  }
+}
+function renderShops(rows, patrol) {
   var body = document.getElementById('shopBody');
   // 刷新前记录正在填写的编辑框（避免清空用户输入）
   var editState = {};
@@ -379,6 +397,14 @@ function renderShops(rows) {
     }
     var td2 = document.createElement('td');
     td2.innerHTML = adBadge(s.adState);
+    if (s.adStale) td2.appendChild(document.createTextNode(' · 状态待更新'));
+    var action = s.lastActionConfirmation;
+    var observation = s.lastObservation;
+    if (action) stamp(td2, (s.adStateEvidenceKind === 'action_confirm' && !s.adStale ? '动作确认 ' : '历史动作确认 ') +
+      (action.state === 'off' ? '暂停 ' : '开启 '), action.at, s.confirmationExpired);
+    if (observation) stamp(td2, (s.adStateEvidenceKind === 'read_only' ? '观测 ' : '历史观测 ') +
+      ({on:'开启',off:'暂停',mixed:'混合'}[observation.state] || '未知') + ' ', observation.at, s.observationExpired);
+    if (!action && !observation) stamp(td2, '状态时间 ', null, true);
     // Cookie 登录文件状态（只读元信息：是否找到/是否过期；绝不展示 Cookie 内容）
     var tdCookie = document.createElement('td');
     var ci = s.cookieInfo || null;
@@ -430,12 +456,30 @@ function renderShops(rows) {
     var td3 = document.createElement('td');
     var rh = s.readHistory || {};
     var success = document.createElement('div');
-    success.textContent = rh.lastSuccessAt ? '上次成功 ' + fmtTime(rh.lastSuccessAt) : '暂无成功记录';
+    success.textContent = rh.lastSuccessAt ? (s.legacyReadTime ? '历史成功审计时间 ' : '上次巡查或手动读取完成 ') + fmtTime(rh.lastSuccessAt) : '暂无成功记录';
     td3.appendChild(success);
+    if (patrol && (s.costExpired || s.ordersExpired || s.adStale || s.displayError || patrol.cycleRunning)) {
+      var stage = document.createElement('div');
+      stage.className = 'muted';
+      stage.textContent = patrol.label;
+      td3.appendChild(stage);
+    }
+    if (s.lastPostReadAt) {
+      var post = document.createElement('div');
+      post.className = 'muted';
+      post.textContent = '上次操作后回读完成 ' + fmtTime(s.lastPostReadAt);
+      td3.appendChild(post);
+    }
+    if (s.displayError || s.readbackPending) {
+      var notice = document.createElement('div');
+      notice.className = s.displayError ? 'bad' : 'muted';
+      notice.textContent = [s.readbackPending ? '操作后回读中' : '', s.displayError].filter(Boolean).join(' · ');
+      td3.appendChild(notice);
+    }
     if (!s.lastDataAt && rh.lastSuccessAt) {
       var waiting = document.createElement('div');
       waiting.className = 'muted';
-      waiting.textContent = '服务启动后尚无新读数';
+      waiting.textContent = '完整采集时间待更新';
       td3.appendChild(waiting);
     }
     var failure = rh.lastFailure;
@@ -466,6 +510,10 @@ function renderShops(rows) {
     td5.textContent = s.orders == null ? '—' : (s.orders + ' 单');
     var td6 = document.createElement('td');
     td6.textContent = feeRatio(s.costCents, s.orders);
+    stamp(td4, '采集 ', s.costFetchedAt, s.costExpired, s.costUpdatedAt || null);
+    stamp(td5, '采集 ', s.ordersFetchedAt, s.ordersExpired, s.ordersUpdatedAt || null);
+    stamp(td6, '采集截至 ', s.ratioAsOf, s.costExpired || s.ordersExpired);
+    td6.title = '按同组费用和订单计算，时间取两者较早的采集时间';
     var tdBal = document.createElement('td');
     tdBal.textContent = s.balanceCents != null ? (s.balanceCents / 100).toFixed(2) + ' 元' : '未知';
     // balanceAt 为 UTC ISO；上海 = UTC+8（无夏令时），行内可见小字显示本机读取时间
@@ -689,9 +737,21 @@ document.getElementById('shopBody').addEventListener('click', function(e) {
   else if (act === 'cancel-edit') closeEdit(id);
 });
 
+var refreshId = 0;
+var appliedId = 0;
+var snapshotEpoch = 0;
+var snapshotSequence = 0;
 async function refresh() {
+  var id = ++refreshId;
   try {
     var s = await api('/api/status');
+    if (Number.isFinite(s.snapshotEpoch) && s.snapshotEpoch > 0 && Number.isSafeInteger(s.snapshotSequence) && s.snapshotSequence > 0) {
+      if (s.snapshotEpoch < snapshotEpoch ||
+          (s.snapshotEpoch === snapshotEpoch && (s.snapshotSequence < snapshotSequence || (s.snapshotSequence === snapshotSequence && id < appliedId)))) return;
+      snapshotEpoch = s.snapshotEpoch;
+      snapshotSequence = s.snapshotSequence;
+    } else if (snapshotSequence || id < appliedId) return;
+    appliedId = Math.max(id, appliedId);
     var modeEl = document.getElementById('mode');
     modeEl.textContent = s.mode;
     modeEl.className = 'badge ' + (s.realMode ? 'real' : 'dry');
@@ -699,17 +759,30 @@ async function refresh() {
     runEl.textContent = s.monitor.running ? '监控运行中' : '监控已停止';
     runEl.className = 'badge ' + (s.monitor.running ? 'dry' : 'off');
     document.getElementById('firstCheck').textContent = s.monitor.firstCheckTime || '';
-    renderShops(s.shopRows || []);
+    var next = s.monitor.nextRunAt;
+    var nextMs = typeof next === 'string' && /(?:Z|[+-][0-9]{2}:[0-9]{2})$/.test(next) ? Date.parse(next) : NaN;
+    var label = !s.monitor.running ? '巡查已停止' : s.monitor.cycleRunning ? '巡查运行中'
+      : !Number.isFinite(nextMs) || !Number.isFinite(Date.parse(s.snapshotAt)) ? '排期未知' : nextMs <= Date.parse(s.snapshotAt) ? '已超轮，等待巡查' : '等待下轮巡查';
+    renderShops(s.shopRows || [], {label:label, cycleRunning:s.monitor.cycleRunning});
+    document.getElementById('sched').className = 'muted';
     document.getElementById('sched').textContent =
-      '调度：每日首查 ' + (s.monitor.firstCheckTime || '—') + ' · 巡查间隔 ' + s.monitor.intervalMinutes + ' 分钟'
+      '页面每 5 秒刷新状态 · 时间为北京时间 · 每日首查 ' + (s.monitor.firstCheckTime || '—') + ' · 整轮结束后等待 ' + s.monitor.intervalMinutes + ' 分钟'
       + ' ｜ 最近巡查 ' + fmtTime(s.monitor.lastCycleAt)
-      + ' ｜ 下次 ' + fmtTime(s.monitor.nextRunAt)
+      + ' ｜ 全局下轮巡查（各店依次读取） ' + (!s.monitor.running ? '已停止' : s.monitor.cycleRunning
+        ? '本轮结束后 ' + s.monitor.intervalMinutes + ' 分钟' : label + (Number.isFinite(nextMs) ? ' ' + fmtTime(next) : ''))
       + (s.ready ? '' : ' ｜ 待配置：' + (s.pending || []).join('；'));
     document.getElementById('errors').innerHTML = (s.recentErrors && s.recentErrors.length)
       ? '<pre>' + esc(s.recentErrors.slice(0, 20).map(function(e){ return '[' + e.ts + '] ' + e.scope + ': ' + e.error; }).join('\\n')) + '</pre>'
       : '<span class="muted">无</span>';
   } catch (e) {
-    showMsg('刷新失败：' + e.message, 'bad');
+    if (id < appliedId) return;
+    appliedId = id;
+    e = e || {};
+    var reason = /^HTTP [45][0-9]{2}$/.test(e.message) ? e.message :
+      e.name === 'TimeoutError' || e.name === 'AbortError' ? '请求超时或取消' :
+      e.name === 'SyntaxError' ? '响应格式错误' : '连接或状态数据异常';
+    document.getElementById('sched').textContent = '状态刷新失败（' + reason + '），页面数据可能已过期';
+    document.getElementById('sched').className = 'bad';
   }
 }
 
@@ -951,7 +1024,7 @@ function createUiServer(monitor, port, opts) {
     const sendJson = (code, obj) => send(code, JSON.stringify(scrubDeep(obj)));
     const url = (req.url || '').split('?')[0];
 
-    if (url.startsWith('/api/shop/qr-login')) res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Cache-Control', 'no-store');
     if (url === '/api/shop/qr-login' && req.method === 'POST') {
       const body = await readBody(req);
       return sendJson(200, startWebQrLogin(monitor, qrSessionFactory, body?.replaceStartedAt));

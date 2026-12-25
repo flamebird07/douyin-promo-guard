@@ -24,6 +24,8 @@
  */
 
 const fs = require('fs');
+const { createGlobalBrowserLock } = require('./global-browser-lock');
+const { hasResourceNotCreatedAttestation } = require('../lib/resource-attestation');
 const path = require('path');
 const { loadShopCookieMeta, resolveCookieFile, checkLoginByBrowser } = require('../login/session');
 const { validateTargetRoi, DEFAULT_TARGET_ROI, validatePlansPerShop, DEFAULT_PLANS_PER_SHOP, resolveEffectivePlansPerShop } = require('../config');
@@ -44,9 +46,10 @@ const guard = require('./guard');
 const { NotConnectedError, AuthError } = require('../lib/errors');
 const { buildHoldLogFields } = require('../login/auth-failure-text');
 const { shanghaiDate, shanghaiClockText, shanghaiWall, shanghaiMs, nextIntervalDelayMs } = require('../lib/time');
+const displayReadings = require('./display-readings');
 const { centsToYuan } = require('../lib/money');
 const log = require('../lib/log');
-const { loadShopReadHistory, rememberShopRead } = require('./shop-read-history');
+const { loadShopReadHistory, rememberShopRead, isLegacySuccess } = require('./shop-read-history');
 
 const DEFAULT_DATA_DIR = path.join(__dirname, '..', '..', 'data');
 const STATE_VERSION = 2;
@@ -228,10 +231,12 @@ class Monitor {
     this._publishLeaseDir = typeof opts.leaseDir === 'string' && opts.leaseDir.trim() !== '' ? opts.leaseDir : null;
     this._publishLeaseExists = typeof opts.leaseExists === 'function' ? opts.leaseExists : null;
     // 全局浏览器操作排队锁（PROMO-IMPL-F1）：所有会打开该店浏览器的读取/开关动作在跨进程
-    // 全局锁内执行，锁忙本轮跳过该店。生产由 watch-drill 注入 {acquire,release}（复用
-    // promo-plan-scheduler 的文件锁原语）；缺省 null = 不排队，行为与旧版完全一致。
+    // 全局锁内执行，锁忙本轮跳过该店。serve、poll 与 watch-drill 共用工程根文件锁。
+    // 未装配文件锁的单元测试实例在本地隔离。
+    this._displayTimeoutMs = Math.min(90000, Math.max(1, Number(opts.displayTimeoutMs) || 90000));
     this._globalBrowserLock = (opts.globalBrowserLock && typeof opts.globalBrowserLock.acquire === 'function')
       ? opts.globalBrowserLock : null;
+    this._browserClaims = this._globalBrowserLock || createGlobalBrowserLock({ memoryOnly: true });
     // 决策层 + 串行门外层（2026-09-22）：每日 07:00 开启 / 低于阈值开启 / 高于阈值暂停统一入口
     this._readAdState = opts.readAdState || null; // 测试注入：本轮回读 currentAdState
     this._switchOrchestrator = opts.switchOrchestrator || null; // 测试注入
@@ -594,7 +599,9 @@ class Monitor {
       }
       let r;
       try {
-        r = await login(loginCfg, resolved.path);
+        const check = await this._withBrowserRead(s.id, () => login(loginCfg, resolved.path));
+        if (check.busy) continue;
+        r = check.value;
       } catch (_) {
         tried.push(`${s.id}（checkLogin 异常）`);
         continue;
@@ -1499,7 +1506,7 @@ class Monitor {
   }
 
   // ── 适配器/协调器 ────────────────────────────────────────────────
-  _makeReader(shopCfg) {
+  _makeReader(shopCfg, displayOnly = false, signal) {
     if (this.config.monitor.mockDataSource === true) {
       const md = this.config.monitor.mockData || {};
       return createMockPromoReader(
@@ -1512,7 +1519,9 @@ class Monitor {
     if (!useQc && !useCompass) return createPromoReaderNotConnected();
     // fix3 生产接线：千川 cost/ad 与罗盘 order 的恢复链共享同一对按店铺绑定的选项。
     // 未登记 authRecoveryPolicy 的店铺不会进入 fix3 恢复链，接线对其零影响。
-    const authRecovery = this._authRecoveryWiring(shopCfg);
+    const authRecovery = displayOnly
+      ? { signal, displayOnly: true, audit: undefined, restoreOnAuthFailure: false, sessionCheckpoint: async () => ({ skipped: true }) }
+      : this._authRecoveryWiring(shopCfg);
     const { createCompositeReader } = require('../adapters/promo-reader');
     let costReader = null;
     let adReader = null;
@@ -1533,7 +1542,7 @@ class Monitor {
       if (this.config.monitor.costDataSource === 'qianchuan') {
         costReader = qc.createQianchuanCostReader(qcOpts);
       }
-      if (this.config.monitor.adListDataSource === 'qianchuan') {
+      if (!displayOnly && this.config.monitor.adListDataSource === 'qianchuan') {
         adReader = qc.createQianchuanAdListReader({
           ...qcOpts,
           adTypes: (this.config.monitor.qianchuan && this.config.monitor.qianchuan.adTypes) || ['uni_promotion', 'standard'],
@@ -1548,7 +1557,7 @@ class Monitor {
       // 2026-11-29 复审整改：现场采集默认关闭，仅当环境变量 PROMO_ORDER_DIAG=1 显式开启。
       orderReader = createCompassOrderReader({
         loginCfg: this.config.login, nowFn: this.nowFn, audit: (e) => this._audit(e), ...authRecovery,
-        ...resolveOrderDiagOptions(),
+        ...(displayOnly ? { orderDiagLog: null } : resolveOrderDiagOptions()),
       });
     }
     return createCompositeReader({ costReader, orderReader, adReader });
@@ -1573,6 +1582,11 @@ class Monitor {
     let c = this._coordinators.get(shopCfg.id);
     if (!c) {
       c = new WholeShopCloseCoordinator({
+        onPair: pair => {
+          const rt = this._runtime(shopCfg.id);
+          if (!pair) rt.displayError = '采集失败，保留上次数据';
+          else displayReadings.publish(rt, pair, this.nowFn());
+        },
         reader: this._injectedReader || this._makeReader(shopCfg),
         controller: this._injectedController || this._makeController(shopCfg),
         config: this.config,
@@ -2004,7 +2018,10 @@ class Monitor {
       const coord = this._getCoordinator(shopCfg);
       let data;
       try {
-        data = await coord.readAndEvaluate(shopCfg, { readOnlyRefresh: true });
+        const read = await this._withBrowserRead(shopId, () => coord.readAndEvaluate(shopCfg, { readOnlyRefresh: true }));
+        if (read.busy) return { ok: true, readOnly: true, shopId, adState: rt.lastAdState,
+          blocked: 'global-browser-op-busy', reason: '浏览器占用中，未启动读取', zeroClick: true };
+        data = read.value;
       } catch (e) {
         if (e instanceof NotConnectedError) {
           rt.lastError = '推广数据读取尚未接入';
@@ -2189,38 +2206,59 @@ class Monitor {
     }
   }
 
-  /**
-   * 全局浏览器操作排队锁（PROMO-IMPL-F1）：跨进程文件锁的取放由 watch-drill 注入
-   * （复用 promo-plan-scheduler 的 acquireProcessLock/releaseProcessLock）。未注入 → 不排队。
-   * 取锁失败（含异常）一律视为忙：让位本店，不在持锁时等待，也不把异常当空闲放行。
-   */
-  _acquireGlobalBrowserOp() {
-    if (!this._globalBrowserLock) return { held: true, token: null, noLock: true };
+  // Older injected action-only locks retain their original contract.
+  async _withBrowserRead(shopId, fn) {
+    if (!this._browserClaims.coversReads) return { busy: false, value: await fn() };
+    const result = await this._withGlobalBrowserOp(fn, this._findShop(shopId) || { id: shopId });
+    if (result.busy) this._auditGlobalBrowserOpBusy(shopId);
+    return result;
+  }
+
+  _acquireGlobalBrowserOp(shopCfg) {
     try {
-      const r = this._globalBrowserLock.acquire();
+      const r = this._browserClaims.acquire(shopCfg);
       if (r && r.held === true) return { held: true, token: r.token };
-      return { held: false };
+      return { held: false, lockError: !!r?.error };
     } catch (_) {
-      return { held: false };
+      return { held: false, lockError: true };
     }
   }
 
   _releaseGlobalBrowserOp(acq) {
     if (!acq || acq.held !== true || acq.noLock === true) return;
-    try { this._globalBrowserLock.release(acq.token); } catch (_) { /* 释放失败不覆盖原结果 */ }
+    try { return this._browserClaims.release(acq.token) !== false; } catch (_) { return false; }
   }
 
-  /**
-   * 在全局浏览器操作锁内执行 fn：正常/异常都在 finally 释放，返回 {busy:false,value}
-   * 或 {busy:true}（未执行 fn）。不新增状态机，只在既有读取/动作外壳外面包一层。
-   */
-  async _withGlobalBrowserOp(fn) {
-    const acq = this._acquireGlobalBrowserOp();
-    if (!acq.held) return { busy: true };
+  // The foreground may finish before the owned work. Only positive
+  // completion of every retained promise permits release. Never expire by time.
+  async _withGlobalBrowserOp(fn, shopCfg) {
+    const acq = this._acquireGlobalBrowserOp(shopCfg);
+    if (!acq.held) return acq.lockError ? { busy: true, lockError: true } : { busy: true };
+    const pending = [];
     try {
-      return { busy: false, value: await fn() };
+      const retain = p => {
+        if (p === false) retain.failed = true;
+        pending.push(Promise.resolve(p).catch(() => false));
+      };
+      return { busy: false, value: await require('./cleanup-scope').runOwned(retain, fn) };
     } finally {
-      this._releaseGlobalBrowserOp(acq);
+      const finish = safe => {
+        const released = safe && this._releaseGlobalBrowserOp(acq);
+        if (!released || pending.length) this._displayAudit({
+          kind:'browser-cleanup', shopId:shopCfg?.id, proven:safe, released,
+        });
+      };
+      if (!pending.length) finish(true);
+      else {
+        // Late opener callbacks can register additional proofs during drain.
+        const drain = async () => {
+          for (let i = 0; i < pending.length; i++) {
+            if (await pending[i] !== true) return false;
+          }
+          return true;
+        };
+        void drain().then(finish, () => finish(false));
+      }
     }
   }
 
@@ -2726,7 +2764,7 @@ class Monitor {
    * - 空清单仅在 listComplete+范围有效时为 off（无目标）；否则 unknown。
    * @returns {Promise<{state:string, error?:{status:string,reason:string,blocked?:string}}>}
    */
-  async _readCurrentAdState(shopCfg) {
+  async _readCurrentAdState(shopCfg, cycleToken) {
     if (this._readAdState) {
       try {
         const r = await this._readAdState(shopCfg);
@@ -2774,13 +2812,16 @@ class Monitor {
     }
     if (this._chengfangScopeConfigured()) {
       // 有界外壳（2026-09-29 08:00 事件）：整次回读带总截止时间，超时终止本次会话并返回可定位的 blocked unknown
-      const cf = await this._readChengfangAdStateBounded(shopCfg);
+      const cf = await this._readChengfangAdStateBounded(shopCfg, cycleToken);
       if (cf && typeof cf === 'object' && cf.balance === undefined) cf.balance = null;
       return cf;
     }
     try {
       const coord = this._getCoordinator(shopCfg);
-      const inventory = await coord.listAllAds(shopCfg);
+      const read = await this._withBrowserRead(shopCfg.id, () => coord.listAllAds(shopCfg));
+      if (read.busy) return { state: 'unknown', globalBusy: true,
+        error: { status: 'blocked', blocked: 'global_browser_op_busy', globalBusy: true, reason: '浏览器占用中，未启动读取' } };
+      const inventory = read.value;
       const ads = inventory.ads || [];
       const confirmedEmpty = inventory.listComplete === true
         && ads.length === 0
@@ -2819,17 +2860,25 @@ class Monitor {
    */
   async _closeSessionBounded(session, waitMs) {
     const browser = session && (session.browser || (session.page && session.page.browser && session.page.browser()));
-    const closeFn = browser && typeof browser.close === 'function'
-      ? () => browser.close()
-      : (session && typeof session.close === 'function' ? () => session.close() : null);
-    if (!closeFn) return { closed: true, error: null, promise: null };
-    let settledOk = false;
-    let settledErr = null;
-    const p = Promise.resolve()
-      .then(() => closeFn())
-      .then(() => { settledOk = true; }, (e) => { settledErr = e || new Error('browser.close rejected'); });
-    await Promise.race([p, new Promise((r) => setTimeout(r, waitMs))]);
-    return { closed: settledOk && !settledErr, error: settledErr, promise: p };
+    let error = null;
+    const promise = (async () => {
+      try {
+        if (browser && typeof browser.close === 'function') {
+          const { closeReadBrowser } = require('../adapters/qianchuan-reader');
+          await closeReadBrowser(browser);
+          if (session !== browser && typeof session.close === 'function') await session.close();
+          if (browser.isConnected && browser.isConnected() !== false) throw Error('still connected');
+        } else if (typeof session?.close === 'function') await session.close();
+        else throw Error('missing close proof');
+        return true;
+      } catch (err) { error = err; return false; }
+    })();
+    let timer;
+    const closed = await Promise.race([promise, new Promise(resolve => {
+      timer = setTimeout(() => resolve(false), waitMs);
+    })]);
+    clearTimeout(timer);
+    return { closed, error, promise };
   }
 
   /**
@@ -3018,7 +3067,9 @@ class Monitor {
     const coord = this._getCoordinator(shopCfg);
     let data;
     try {
-      data = await coord.readAndEvaluate(shopCfg);
+      const read = await this._withBrowserRead(shopCfg.id, () => coord.readAndEvaluate(shopCfg));
+      if (read.busy) return null;
+      data = read.value;
     } catch (e) {
       const reason = `mixed 重判重新读取费用/订单失败：${e.reason || e.message}`;
       this._audit({ kind: 'ad-switch', step: 'mixed-reconcile-data', shopId: shopCfg.id, ok: false, reason });
@@ -3065,7 +3116,7 @@ class Monitor {
     let freshData = null;
     const res = await orch.reconcileMixedAndReoperate({
       shopId: shopCfg.id,
-      readFull: async () => this._readCurrentAdState(shopCfg),
+      readFull: async () => this._readCurrentAdState(shopCfg, cycleToken),
       redecide: async () => {
         freshData = await this._readMixedReconcileData(shopCfg);
         if (!freshData) {
@@ -3249,19 +3300,21 @@ class Monitor {
    * 生产回读外壳（批次二收敛：单次读 + 有界关闭 + 失败重试一次）：
    * - 每次读取独立浏览器；整次读取共用一个 deadline（默认 300s）；
    * - 会话关闭在 _readChengfangAdState 的 try/finally 内以 closeWaitMs（默认 60s）有界完成；
-   * - 仅瞬态错误在同一 deadline 预算内重试一次；关闭失败只记日志，不登记跨周期收口门；
+   * - 仅瞬态错误在同一 deadline 预算内重试一次，未结清时保留资源锁；
    * - 截止后到达的迟到会话立即有界关闭，绝不留无人管理的浏览器。
    * 审计 kind:ad-state-read：start / done(ok|error) / deadline / retry。
    */
-  async _readChengfangAdStateBounded(shopCfg) {
+  async _readChengfangAdStateBounded(shopCfg, cycleToken) {
     // 全局浏览器操作排队锁（PROMO-IMPL-F1）：外壳取锁 → 读取（含瞬态重读/会话关闭）→
     // finally 释放；锁忙不进入真实读取，返回带 globalBusy 的 unknown 标记，绝不编造平台状态。
-    const r = await this._withGlobalBrowserOp(() => this._readChengfangAdStateBoundedInner(shopCfg));
+    const scope = { ...this._findShop(shopCfg.id), ...shopCfg };
+    const r = await this._withGlobalBrowserOp(retain =>
+      this._readChengfangAdStateBoundedInner(shopCfg, retain, cycleToken), scope);
     if (r.busy) {
       return {
         state: 'unknown', globalBusy: true,
         error: {
-          status: 'blocked', reason: '全局浏览器操作锁忙（其它店发布/恢复/巡查在途），本轮跳过',
+          status: 'blocked', reason: '浏览器资源占用或收尾未确认，本轮跳过',
           blocked: 'global_browser_op_busy', globalBusy: true,
         },
       };
@@ -3269,7 +3322,7 @@ class Monitor {
     return r.value;
   }
 
-  async _readChengfangAdStateBoundedInner(shopCfg) {
+  async _readChengfangAdStateBoundedInner(shopCfg, retain, cycleToken) {
     const timeoutMs = this._adStateMsOption('adStateReadTimeoutMs', 300000);
     const closeWaitMs = this._adStateMsOption('adStateCloseWaitMs', 60000);
     // 首读与最多一次瞬态重读共用同一个 deadline；重读只使用剩余预算。
@@ -3285,55 +3338,74 @@ class Monitor {
       }
       try { this._audit({ kind: 'ad-state-read', shopId: shopCfg.id, event: 'start', timeoutMs: remaining, attempt: attempt + 1 }); } catch (_) { /* 审计失败不影响 */ }
       const steps = [];
+      if (cycleToken?.aborted) return {state:'unknown',error:{status:'blocked',blocked:'ad_state_read',cancelled:true,reason:'读取已取消'}};
       let session = null;
       let timedOut = false;
       // 协作取消令牌：截止后不再启动新的店铺/候选浏览器进程，本次 work 尽快 settle。
       const cancelToken = { cancelled: false, reason: null };
+      const resources = [];
+      let closing;
+      const close = () => closing ||= this._closeSessionBounded(session, closeWaitMs);
       const meta = {
-        steps,
-        closeWaitMs,
-        cancelToken,
-        onSession: (sess) => {
-          session = sess;
-          // 迟到会话（截止后才建立/返回）：立即有界关闭；失败只记日志，不引入跨周期状态。
-          if (timedOut) {
-            this._closeSessionBounded(sess, closeWaitMs).then((r) => {
-              if (!r.closed) log.warn(`回读迟到会话关闭失败（${shopCfg.id}）：${String((r.error && r.error.message) || r.error || 'unknown').slice(0, 120)}`);
-            }).catch((e) => {
-              log.warn(`回读迟到会话关闭异常（${shopCfg.id}）：${String((e && e.message) || e).slice(0, 120)}`);
-            });
-          }
-        },
+        steps, closeWaitMs, cancelToken, close,
+        onResource: handle => resources.push(handle),
+        onSession: sess => { session = sess; },
       };
       const work = this._readChengfangAdState(shopCfg, meta);
-      let timer = null;
-      let deadlineFired = false;
+      const resourcesClosed = () => {
+        try { return resources.every(h => h.isConnected?.() === false); }
+        catch (_) { return false; }
+      };
+      // Wait for the real work even if a disconnect came first. A bounded
+      // close result is only a snapshot; its promise carries final proof.
+      const drain = async () => {
+        await work;
+        if (session) {
+          const cr = await close();
+          if (!(await cr.promise)) return false;
+        } else if (!(meta.notCreated || meta.openerCleanup?.closed)) return false;
+        return !retain.failed && resourcesClosed();
+      };
+      let timer, cancellation;
       let result;
       try {
-        result = await Promise.race([
-          work,
-          new Promise((resolve) => { timer = setTimeout(() => { timedOut = true; deadlineFired = true; cancelToken.cancelled = true; cancelToken.reason = 'read-deadline'; resolve({ __readDeadline: true }); }, remaining); }),
-        ]);
-      } catch (e) {
+        const deadline = new Promise(resolve => {
+          const stop = reason => {
+            timedOut = true;
+            cancelToken.cancelled = true;
+            cancelToken.reason = reason;
+            resolve(null);
+          };
+          timer = setTimeout(() => stop('read-deadline'), remaining);
+          if (cycleToken) cancellation = setInterval(() => {
+            if (cycleToken.aborted) stop('cancelled');
+          }, 20);
+        });
+        result = await Promise.race([work, deadline]);
+      } catch (err) {
+        // A synchronous preflight failure cannot own a browser. Once the
+        // launcher has begun, a rejected work promise is not cleanup proof.
+        if (meta.openerStarted || session || resources.length) retain(drain());
+        throw err;
+      } finally {
         clearTimeout(timer);
-        if (session) await this._closeSessionBounded(session, closeWaitMs).catch(() => {});
-        throw e;
+        clearInterval(cancellation);
       }
-      clearTimeout(timer);
-      const lastStep = steps.length ? steps[steps.length - 1] : null;
-      if (deadlineFired) {
-        // 截止收口：对已建立的会话做一次有界关闭；无会话则由 onSession 在迟到会话到达时有界关闭。
-        let cleanup = 'closed';
-        if (session) {
-          const cr = await this._closeSessionBounded(session, closeWaitMs);
-          if (!cr.closed) {
-            cleanup = 'blocked';
-            log.warn(`回读截止后会话关闭失败（${shopCfg.id}）：${String((cr.error && cr.error.message) || cr.error || 'unknown').slice(0, 120)}`);
-          }
-        }
-        try { this._audit({ kind: 'ad-state-read', shopId: shopCfg.id, event: 'deadline', lastStep, timeoutMs, cleanup, attempt: attempt + 1 }); } catch (_) { /* 审计失败不影响 */ }
-        const why = cleanup === 'blocked' ? '会话关闭失败/未确认' : '已终止本次会话';
-        return { state: 'unknown', error: { status: 'blocked', reason: `回读截止（${timeoutMs}ms）已到：${why}；最后步骤：${lastStep || '未记录'}`, blocked: 'ad_state_read', timeout: true, lastStep, cleanup } };
+      const lastStep = steps.at(-1) || null;
+      if (timedOut) {
+        if (session) void close();
+        const tail = drain().catch(() => false);
+        const settled = await Promise.race([tail, new Promise(resolve => setImmediate(() => resolve(false)))]);
+        if (!settled) retain(tail);
+        const cancelled = cancelToken.reason === 'cancelled';
+        const cleanup = settled ? 'closed' : 'blocked';
+        this._displayAudit({kind:'ad-state-read',shopId:shopCfg.id,event:'deadline',lastStep,timeoutMs,cleanup,cancelled,attempt:attempt+1});
+        return {state:'unknown',error:{status:'blocked',reason:(cancelled ? '回读取消' : '回读截止') + (settled ? '，已结清' : '，关闭失败或工作结清未确认'),
+          blocked:'ad_state_read',timeout:!cancelled,cancelled,lastStep,cleanup}};
+      }
+      if (retain.failed || !meta.closeState?.closed || !resourcesClosed()) {
+        retain(drain());
+        if (meta.closeState) meta.closeState.closed = false;
       }
       // 正常结束：闭环审计（done 携带脱敏后的 blocked/status/reason/timeout/lastStep）。
       try {
@@ -3436,6 +3508,9 @@ class Monitor {
    * _meta（外壳注入）：steps=步骤收集数组；onSession=会话建立回调（供截止时终止会话）。
    */
   async _readChengfangAdState(shopCfg, _meta = null) {
+    const assertActive = () => {
+      if (_meta?.cancelToken?.cancelled) throw Error('read cancelled');
+    };
     const markStep = (s) => { if (_meta && _meta.steps && _meta.steps.length < 64) _meta.steps.push(s); };
     const opener = this._chengfangOpener || defaultChengfangOpener;
     const loginCfg = this.config.login;
@@ -3443,10 +3518,11 @@ class Monitor {
       || ['全店托管', '商品自选']).filter((t) => t === '全店托管' || t === '商品自选');
     let session = null;
     try {
+      if (_meta) _meta.openerStarted = true;
       markStep('session-open');
       // audit 透传：只读状态开会话与批次开会话同链（默认开启器 → openChengfangShop/检查点）
       session = await opener({
-        loginCfg, shopCfg, audit: (e) => this._audit(e), readOnlyStatus: true,
+        loginCfg, shopCfg, audit: (e) => this._audit(e), readOnlyStatus: true, onResource: _meta?.onResource,
         // fix3：乘方/enable-phase 读取路径与 poll 同款对照店接线（restoreControlCheck +
         // onAuthClosedOut 经 defaultChengfangOpener → openChengfangShop → openQianchuanHome
         // 透传进恢复链）。未登记 authRecoveryPolicy 的店铺不进 fix3，对其零影响。
@@ -3454,6 +3530,7 @@ class Monitor {
         ...( (_meta && _meta.cancelToken) ? { cancelToken: _meta.cancelToken } : {} ),
       });
       if (_meta && _meta.onSession) _meta.onSession(session);
+      if (_meta?.cancelToken?.cancelled) return { state:'unknown', error:{blocked:'ad_state_read',reason:'迟到会话仅收口'} };
       if (!session || !session.page || (!session.controller && !session.readOnlyEmpty)) {
         return { state: 'unknown', error: { status: 'blocked', reason: '乘方会话不完整（缺 page/controller）', blocked: 'ad_state_read' } };
       }
@@ -3462,6 +3539,7 @@ class Monitor {
       const identity = session.readOnlyEmpty
         ? await verifyChengfangReadOnlyEmpty({ evidence: session.readOnlyEmpty, page, shopCfg })
         : await controller.verifyIdentity({ page, shopCfg });
+      assertActive();
       guard.checkControllerIdentity(identity, shopCfg);
       const identityOk = identity.ok === true;
       // 余额（2026-09-27，账户级只读展示字段）：与广告状态同一乘方会话、同一页面，
@@ -3476,6 +3554,7 @@ class Monitor {
       } catch (e) {
         balance = { balanceCents: null, balanceText: null, reason: String((e && e.message) || e).slice(0, 120), balanceAt: new Date(this.nowFn()).toISOString() };
       }
+      assertActive();
       if (session.readOnlyEmpty) {
         const freshIdentity = await verifyChengfangReadOnlyEmpty({ evidence: session.readOnlyEmpty, page, shopCfg });
         guard.checkControllerIdentity(freshIdentity, shopCfg);
@@ -3486,6 +3565,7 @@ class Monitor {
       const planStatesByView = {};
       let sawTab = false;
       let emptyEvidence = true;
+      assertActive();
       for (const tab of tabs) {
         const counts = { on: 0, off: 0, unknown: 0 };
         planStatesByView[tab] = counts;
@@ -3514,7 +3594,9 @@ class Monitor {
           }
           tabRefreshOk = rf.refreshed === true;
         }
+        assertActive();
         await controller.switchView({ page, tab });
+        assertActive();
         let pageNo = 0;
         const seenIds = new Set();
         const seenPages = new Set();
@@ -3523,7 +3605,9 @@ class Monitor {
         while (true) {
           pageNo += 1;
           markStep(`read:${tab}:p${pageNo}`);
+          assertActive();
           let v = await controller.readView({ page, tab });
+          assertActive();
           if (shopCfg?.id === '敏姐女装定制' && shopCfg.name === shopCfg.id && tab === '全店托管' &&
               pageNo === 1 && identityOk && tabRefreshOk && v?.tab === tab && !v.error && !v.rows?.error &&
               Array.isArray(v.rows?.rows) && v.rows.rows.length === 0 && v.rows.total == null &&
@@ -3617,6 +3701,7 @@ class Monitor {
             return { state: 'unknown', error: { status: 'blocked', reason: `乘方「${tab}」分页超过上限，清单不完整`, blocked: 'inventory' } };
           }
           markStep(`next:${tab}:p${pageNo}`);
+          assertActive();
           const next = await controller.clickNextPage({ page });
           if (!next || next.clicked !== true) {
             return { state: 'unknown', error: { status: 'blocked', reason: `乘方「${tab}」翻页失败，清单不完整`, blocked: 'inventory' } };
@@ -3645,8 +3730,10 @@ class Monitor {
       const authType = (e instanceof AuthError || (e && e.code === 'AUTH')) && !isIdentity;
       // opener 在返回会话前失败时，适配器可能已创建并关闭了浏览器；只有它给出的
       // 「本次已严格关闭」独立核对证据才能作为同一周期重读的依据。
+      if (_meta) _meta.notCreated = hasResourceNotCreatedAttestation(e);
       const cleanup = readChengfangCleanupEvidence(e);
       if (_meta && cleanup) _meta.openerCleanup = cleanup;
+      if (_meta?.cancelToken?.cancelled) return {state:'unknown',error:{blocked:'ad_state_read',reason:'已取消'}};
       // F5-R9：Cookie 解析/结构/读取受阻、身份、通用 Auth 均按具体故障分类；
       // 只有正式登录检测的正证据才是 auth（可要求重新登录），其余保持原 reason。
       // AUTH-60S FINAL：携带 loginEvidence 时由结构性证据 + 连续观测窗口决定 cls（任一
@@ -3678,7 +3765,7 @@ class Monitor {
         // R9（2026-10-25）：无 _meta 直调时的 fallback 与有界外壳默认保持一致（60s），
         // 显式 adStateCloseWaitMs 配置仍优先；严格 browser.close 成功才算 closed 不变。
         const waitMs = (_meta && _meta.closeWaitMs) || this._adStateMsOption('adStateCloseWaitMs', 60000);
-        const cr = await this._closeSessionBounded(session, waitMs);
+        const cr = await (_meta?.close ? _meta.close() : this._closeSessionBounded(session, waitMs));
         closed = cr.closed === true;
         closeError = cr.error || null;
         source = 'session';
@@ -3705,11 +3792,11 @@ class Monitor {
       const confirmedAt = new Date(this.nowFn()).toISOString();
       if (o === 'nothing_to_pause' && batch.allPausedConfirmed === true) {
         this.adBelief[shopId] = { on: false, at: confirmedAt, evidence: '只读核验确认全部已暂停' };
-        this._applyConfirmedAdState(shopId, 'off', confirmedAt, '只读核验确认全部已暂停');
+        this._applyConfirmedAdState(shopId, 'off', confirmedAt, '只读核验确认全部已暂停', true);
         this._saveState();
       } else if (o === 'nothing_to_enable' && batch.allEnabledConfirmed === true) {
         this.adBelief[shopId] = { on: true, at: confirmedAt, evidence: '只读核验确认全部已开启' };
-        this._applyConfirmedAdState(shopId, 'on', confirmedAt, '只读核验确认全部已开启');
+        this._applyConfirmedAdState(shopId, 'on', confirmedAt, '只读核验确认全部已开启', true);
         this._saveState();
       }
       return;
@@ -3719,6 +3806,90 @@ class Monitor {
     this._recordBatch(shopId, batch);
     this._memPush(this.actions, { shopId, ...this._summarizeBatch(batch) }, undefined, 'batch');
     this._audit({ kind: 'action', shopId, ...this._summarizeBatch(batch) });
+  }
+
+  // Called after settlement, outside the action and its retry/decision chain.
+  _displayAudit(event) {
+    try { this._audit(event); } catch (_) { /* display audit cannot undo a settled action */ }
+  }
+
+  async _refreshAfterSwitch(shopCfg, settled, token) {
+    const started = performance.now();
+    const limit = this._displayTimeoutMs;
+    const audit = fields => this._displayAudit({ kind: 'post-switch-read', shopId: shopCfg.id,
+      durationMs: Math.ceil(performance.now() - started), limitMs: limit, readOnly: true, ...fields });
+    const rt = settled && this._isShopActive(shopCfg.id) ? this._runtime(shopCfg.id) : null;
+    const skip = !settled ? 'no-settlement' : !rt ? 'inactive'
+      : !this.realMode || this.config.execution.dryRun === true || settled.batch?.dryRun || settled.batch?.batch?.dryRun ||
+        ['dry','dry_failed'].includes(settled.outcome || settled.batch?.batch?.outcome || settled.batch?.outcome) ? 'dry-run'
+      : settled.serial !== 'confirmed' ? 'unconfirmed'
+      : settled.zeroClick || settled.dispatched === 0 ? 'no-dispatch'
+      : rt.readbackPending ? 'pending' : null;
+    if (skip) {
+      if (skip === 'unconfirmed' && settled.serial === 'unknown') rt.unconfirmedSwitch = true;
+      audit({ code: 'skipped', reason: skip, ok: false });
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    const expired = () => performance.now() - started >= limit;
+    const stop = () => {
+      if (token?.aborted || expired()) controller.abort(token?.aborted ? 'cancelled' : 'timeout');
+      signal.throwIfAborted();
+    };
+    let timer, cancellation, detail;
+    let code = 'ok';
+    const messages = {
+      busy: '浏览器忙，待下轮更新', timeout: '操作后回读超时', cancelled: '巡查中止，回读取消',
+      invalid: '回读核验失败', read: '操作后回读失败', internal: '回读程序异常',
+      rejected: '读数时间异常', lock: '浏览器锁异常',
+    };
+    rt.readbackPending = true;
+    try {
+      stop();
+      // Only the caller races the deadline for browser-backed readers. Their lock
+      // covers late launch and awaited close, even after the caller has returned.
+      const deadline = new Promise(resolve => {
+        signal.addEventListener('abort', () => resolve(null), { once: true });
+        // Reserve up to 500 ms inside the caller's budget for timer jitter and audit.
+        const remaining = limit - (performance.now() - started) - Math.min(500, limit / 100);
+        timer = setTimeout(() => controller.abort('timeout'), Math.max(1, remaining));
+        if (token) cancellation = setInterval(() => {
+          if (token.aborted) controller.abort('cancelled');
+        }, 50);
+      });
+      // Existing lock injection is synchronous try-acquire, never a queued wait.
+      const work = this._withGlobalBrowserOp(() => {
+        stop();
+        const reader = this._injectedReader || this._makeReader(shopCfg, true, signal);
+        const coord = new WholeShopCloseCoordinator({ reader, config: this.config, now: this.nowFn });
+        const read = coord.readVerifiedPair(shopCfg, signal);
+        return this._injectedReader && !this._browserClaims.coversReads
+          ? Promise.race([read, deadline]) : read;
+      }, shopCfg);
+      const result = await Promise.race([work, deadline]);
+      stop();
+      if (result.busy) code = result.lockError ? 'lock' : 'busy';
+      else {
+        const completed = this.nowFn();
+        if (!displayReadings.publish(rt, result.value, completed)) code = 'rejected';
+        else rt.lastPostReadAt = new Date(completed).toISOString();
+      }
+    } catch (err) {
+      code = signal.aborted ? signal.reason : err?.name === 'DataGuardError' ? 'invalid'
+        : err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError ? 'internal' : 'read';
+      const http = /\bHTTP\s+([45]\d{2})\b/i.exec(String(err?.message || ''));
+      detail = http ? 'HTTP ' + http[1] : ['TypeError','RangeError','ReferenceError','DataGuardError','TimeoutError','AuthError']
+        .includes(err?.name) ? err.name : messages[code];
+    } finally {
+      clearTimeout(timer);
+      clearInterval(cancellation);
+      rt.readbackPending = false;
+    }
+    if (code !== 'ok') rt.displayError = messages[code] +
+      (detail && detail !== messages[code] ? '（' + detail + '）' : '') + '，保留上次数据';
+    audit({ ok: code === 'ok', code, reason: detail || messages[code] || null,
+      ...(code === 'ok' ? { costFetchedAt: rt.displayPair.costFetchedAt, ordersFetchedAt: rt.displayPair.ordersFetchedAt } : {}) });
   }
 
   /**
@@ -3774,7 +3945,8 @@ class Monitor {
       preActionId: opts.preActionId || null,
       persistBeforeRelease: () => this._saveState(),
       readState: async () => {
-        const r = await this._readCurrentAdState(shopCfg);
+        const r = await this._readCurrentAdState(shopCfg, cycleToken);
+        if (!r.globalBusy) this._applyObservedAdState(shopCfg.id, r.state, '动作前状态复核');
         return r.state;
       },
       decide,
@@ -3813,11 +3985,12 @@ class Monitor {
       },
     });
 
-    if (action === 'enable' && settled.serial && settled.serial !== 'not_sent') {
+    if (action === 'enable' && settled?.serial && settled.serial !== 'not_sent') {
       const b0 = settled.batch || {};
       const br0 = b0.batch || b0;
       this._commitExecutedBatch(shopCfg.id, br0 && br0.outcome ? br0 : b0);
     }
+    await this._refreshAfterSwitch(shopCfg, settled, cycleToken);
     // 动作回读未确认（unknown/partial）且本轮不是修复轮：mixed 不是完成态，同轮重判并重操作一次
     // （有界：本调用带 fromMixedReconcile 的嵌套修复不再交接，不忙循环、不无限补点）。
     if (opts.fromMixedReconcile !== true && settled && settled.serial === 'unknown') {
@@ -3926,12 +4099,12 @@ class Monitor {
   async _executeEnableBatchFor(shopCfg, cycleToken, opts = {}) {
     // 全局浏览器操作排队锁（PROMO-IMPL-F1）：开关动作执行处取锁 → 执行 → finally 释放。
     // 锁忙 = 本轮零动作跳过（不调用真实执行体、不点任何开关），审计同形状 skipped。
-    const r = await this._withGlobalBrowserOp(() => this._executeEnableBatchForInner(shopCfg, cycleToken, opts));
+    const r = await this._withGlobalBrowserOp(() => this._executeEnableBatchForInner(shopCfg, cycleToken, opts), shopCfg);
     if (r.busy) {
       this._auditGlobalBrowserOpBusy(shopCfg.id);
       return {
         status: 'skipped', outcome: 'skipped', neverSent: true, globalBusy: true, zeroClick: true,
-        reason: '全局浏览器操作锁忙（其它店发布/恢复/巡查在途），本轮跳过开关动作',
+        reason: '浏览器资源占用或收尾未确认，本轮跳过开关动作',
         counts: { confirmed: 0, failed: 0, unknown: 0, skipped: 0, cancelled: 0 },
       };
     }
@@ -3989,7 +4162,9 @@ class Monitor {
       let data;
       try {
         this._setShopActivity(shopCfg.id, '读取数据中（费用/订单）');
-        data = await coord.readAndEvaluate(shopCfg);
+        const read = await this._withBrowserRead(shopCfg.id, () => coord.readAndEvaluate(shopCfg));
+        if (read.busy) return { status: 'skipped', globalBusy: true, reason: 'global-browser-op-busy' };
+        data = read.value;
       } catch (e) {
         if (e instanceof NotConnectedError) {
           rt.lastError = '推广数据读取尚未接入（等待用户提供推广页面）';
@@ -4048,14 +4223,14 @@ class Monitor {
 
       // 5) 本轮回读 currentAdState（清单身份/完整性失败 → blocked，不得包成 ok）
       this._setShopActivity(shopCfg.id, '读取广告状态（乘方清单回读）');
-      const stateRead = await this._readCurrentAdState(shopCfg);
+      const stateRead = await this._readCurrentAdState(shopCfg, cycleToken);
       this._applyBalanceToLastData(candidate, stateRead);
       // 全局浏览器操作锁忙（PROMO-IMPL-F1）：本轮跳过该店，绝不改写广告状态、不落读取失败。
       if (stateRead.globalBusy === true) {
         rt.dataRefreshing = false;
         if (rt.lastData && typeof rt.lastData === 'object') rt.lastData.refreshing = false;
         this._auditGlobalBrowserOpBusy(shopCfg.id);
-        return { status: 'skipped', reason: '全局浏览器操作锁忙（其它店发布/恢复/巡查在途），本轮跳过', globalBusy: true };
+        return { status: 'skipped', reason: '浏览器资源占用或收尾未确认，本轮跳过', globalBusy: true };
       }
       if (stateRead.error) {
         const err = stateRead.error;
@@ -4254,12 +4429,12 @@ class Monitor {
   async _pollChengfangOver(shopCfg, data, cycleToken, trigger, opts = {}) {
     // 全局浏览器操作排队锁（PROMO-IMPL-F1）：暂停动作执行处取锁 → 执行 → finally 释放。
     // 锁忙 = 本轮零动作跳过（不打开页面、不点任何开关）。
-    const r = await this._withGlobalBrowserOp(() => this._pollChengfangOverInner(shopCfg, data, cycleToken, trigger, opts));
+    const r = await this._withGlobalBrowserOp(() => this._pollChengfangOverInner(shopCfg, data, cycleToken, trigger, opts), shopCfg);
     if (r.busy) {
       this._auditGlobalBrowserOpBusy(shopCfg.id);
       return {
         status: 'skipped', outcome: 'skipped', neverSent: true, globalBusy: true, zeroClick: true,
-        reason: '全局浏览器操作锁忙（其它店发布/恢复/巡查在途），本轮跳过暂停动作',
+        reason: '浏览器资源占用或收尾未确认，本轮跳过暂停动作',
         counts: { confirmed: 0, failed: 0, unknown: 0, skipped: 0, cancelled: 0 },
       };
     }
@@ -4482,7 +4657,7 @@ class Monitor {
     const today = businessDate || shanghaiDate(this.nowFn());
 
     // 决策层：当前状态只来自本轮回读（adBelief 仅审计，不得代替回读、不得直接触发点击）
-    const stateRead0 = await this._readCurrentAdState(shopCfg);
+    const stateRead0 = await this._readCurrentAdState(shopCfg, cycleToken);
     const currentAdState = stateRead0.state;
     // 全局浏览器操作锁忙（PROMO-IMPL-F1）：本次开启相位零动作跳过（skipped 不标记当日完成，
     // 窗口内重试），不写 adState、不落读取失败。
@@ -4493,7 +4668,10 @@ class Monitor {
     // 缺口 B（2026-10-19）：开启相位的回读失败必须进入 API 页面详情（lastReadError/lastError）；
     // 本轮读取成功则清除上一轮遗留的旧错误，不把临时错误写成登录失效（_applyReadFailure 按具体分类）。
     if (stateRead0.error) this._applyReadFailure(shopCfg.id, stateRead0.error);
-    else this._clearReadFailure(shopCfg.id);
+    else {
+      this._clearReadFailure(shopCfg.id);
+      this._applyObservedAdState(shopCfg.id, currentAdState, '开启首查状态回读');
+    }
     // unknown 槽位核验释放（2026-09-29 第 6 阶段）：每日开启相位复用**同一份**本轮回读做核验
     // （不重开页面、零额外点击）。释放条件要求回读状态=旧动作目标态，因此释放成功时
     // currentAdState 即目标态，后续决策自然进入正常路径（如 pause 槽位被全量 off 释放 →
@@ -4628,7 +4806,7 @@ class Monitor {
       targetState: 'on',
       persistBeforeRelease: () => this._saveState(),
       readState: async () => {
-        const r = await this._readCurrentAdState(shopCfg);
+        const r = await this._readCurrentAdState(shopCfg, cycleToken);
         if (r && r.globalBusy === true) {
           // 全局浏览器操作锁忙（PROMO-IMPL-F1）：动作前回读让位，不落读取失败、不执行开启。
           enableReadError = this._maskReadError(r.error, shopCfg.id);
@@ -4639,6 +4817,7 @@ class Monitor {
         } else {
           enableReadError = null;
           this._clearReadFailure(shopCfg.id);
+          this._applyObservedAdState(shopCfg.id, r.state, '开启前状态复核');
         }
         return r.state;
       },
@@ -4661,6 +4840,7 @@ class Monitor {
       },
     });
 
+    if (!settled) return this._mapSwitchReturn({ action: 'enable', settled });
     // 缺口 A（2026-10-19）：旧 enable unknown 以「目标未达成」结案后，同一轮新建的 enable 动作
     // 与旧 actionId 关联审计（保留 old actionId、结案类型、证据摘要、新 actionId）。
     if (settled.actionId && this._pendingEnableRecreation && this._pendingEnableRecreation.shopId === shopCfg.id) {
@@ -4751,6 +4931,7 @@ class Monitor {
       // 缺口 B：动作前复核读失败的详细原因随 unknown 记录保留（confirmed 成功不携带旧错误）。
       readError: okStatus === 'unknown' ? (enableReadError || null) : null,
     });
+    await this._refreshAfterSwitch(shopCfg, settled, cycleToken);
     return this._mapSwitchReturn({ action: 'enable', settled });
   }
 
@@ -4821,12 +5002,12 @@ class Monitor {
    */
   async _pollLegacyWholeShopOver(shopCfg, data, cycleToken) {
     // 全局浏览器操作排队锁（PROMO-IMPL-F1）：历史全店暂停动作同样在全局锁内执行。
-    const r = await this._withGlobalBrowserOp(() => this._pollLegacyWholeShopOverInner(shopCfg, data, cycleToken));
+    const r = await this._withGlobalBrowserOp(() => this._pollLegacyWholeShopOverInner(shopCfg, data, cycleToken), shopCfg);
     if (r.busy) {
       this._auditGlobalBrowserOpBusy(shopCfg.id);
       return {
         status: 'skipped', outcome: 'skipped', neverSent: true, globalBusy: true, zeroClick: true,
-        reason: '全局浏览器操作锁忙（其它店发布/恢复/巡查在途），本轮跳过暂停动作',
+        reason: '浏览器资源占用或收尾未确认，本轮跳过暂停动作',
         counts: { confirmed: 0, failed: 0, unknown: 0, skipped: 0, cancelled: 0 },
       };
     }
@@ -4918,7 +5099,11 @@ class Monitor {
       orders: data.orders.valueCount,
       source: data.cost.source,
       fetchedAt: data.cost.fetchedAt,
-      pageUpdatedAt: data.cost.pageUpdatedAt || data.orders.pageUpdatedAt || null,
+      ordersFetchedAt: data.orders.fetchedAt,
+      ordersSource: data.orders.source,
+      costUpdatedAt: data.cost.pageUpdatedAt || null,
+      ordersUpdatedAt: data.orders.pageUpdatedAt || null,
+      pageUpdatedAt: data.cost.pageUpdatedAt || null,
       perOrderText: perOrderDisplayText(data.cost.valueCents, data.orders.valueCount),
       over: data.evaluation.over,
     };
@@ -5018,10 +5203,10 @@ class Monitor {
     // 开启确认（含 nothing_to_enable）→ 开。partial/unknown 不更新（不臆断）。
     if (batch.allPausedConfirmed === true) {
       this.adBelief[shopId] = { on: false, at: rec.lastBatchAt, evidence: batch.outcome === 'nothing_to_pause' ? '只读核验确认全部已暂停' : '暂停批次回读确认全部已暂停' };
-      this._applyConfirmedAdState(shopId, 'off', rec.lastBatchAt, this.adBelief[shopId].evidence);
+      this._applyConfirmedAdState(shopId, 'off', rec.lastBatchAt, this.adBelief[shopId].evidence, batch.outcome === 'nothing_to_pause');
     } else if (batch.allEnabledConfirmed === true) {
       this.adBelief[shopId] = { on: true, at: rec.lastBatchAt, evidence: batch.outcome === 'nothing_to_enable' ? '只读核验确认全部已开启' : '开启批次回读确认全部已开启' };
-      this._applyConfirmedAdState(shopId, 'on', rec.lastBatchAt, this.adBelief[shopId].evidence);
+      this._applyConfirmedAdState(shopId, 'on', rec.lastBatchAt, this.adBelief[shopId].evidence, batch.outcome === 'nothing_to_enable');
     }
     this._pruneBatches();
     this._saveState();
@@ -5033,11 +5218,25 @@ class Monitor {
    * - partial / unknown / 未发出 / persistence_failed 不得调用本方法；
    * - 确认时间单独记 adStateConfirmedAt；使旧的只读观测时间失效（当前状态以动作为准）。
    */
-  _applyConfirmedAdState(shopId, state, confirmedAt, evidence) {
+  _applyConfirmedAdState(shopId, state, confirmedAt, evidence, readOnly = false) {
     if (state !== 'on' && state !== 'off') return;
     const rt = this._runtime(shopId);
+    const evidenceTime = confirmedAt === undefined ? new Date(this.nowFn()).toISOString() : confirmedAt;
+    const comparedAt = rt.adStateObservedAt || rt.adStateConfirmedAt || null;
+    const invalid = typeof evidenceTime !== 'string' || !Number.isFinite(Date.parse(evidenceTime));
+    if (invalid || Date.parse(evidenceTime) < Date.parse(comparedAt)) {
+      this._displayAudit({ kind: 'ad-evidence-rejected', shopId, state, evidence, evidenceTime,
+        comparedAt, readOnly, reason: invalid ? 'invalid' : 'older' });
+      return;
+    }
+    if (readOnly) {
+      return this._applyObservedAdState(shopId, state, evidence, evidenceTime);
+    }
+    rt.unconfirmedSwitch = false;
     rt.lastAdState = state;
-    rt.adStateConfirmedAt = confirmedAt || new Date(this.nowFn()).toISOString();
+    // Historical timestamps are never consulted by action gates.
+    rt.lastActionConfirmation = { state, at: evidenceTime };
+    rt.adStateConfirmedAt = evidenceTime;
     rt.adStateConfirmEvidence = evidence || null;
     // 当前状态已由动作确认建立 → 旧只读观测时间不得再作为本状态的展示时间
     rt.adStateObservedAt = null;
@@ -5052,11 +5251,13 @@ class Monitor {
    *   避免页面出现「新状态 + 旧确认时间」；
    * - unknown/失败同样只记观测，不得伪称动作确认。
    */
-  _applyObservedAdState(shopId, state, evidence) {
+  _applyObservedAdState(shopId, state, evidence, observedAt) {
     const rt = this._runtime(shopId);
     const next = state || 'unknown';
+    rt.unconfirmedSwitch = false;
     rt.lastAdState = next;
-    rt.adStateObservedAt = new Date(this.nowFn()).toISOString();
+    rt.adStateObservedAt = observedAt || new Date(this.nowFn()).toISOString();
+    rt.lastObservation = { state: next, at: rt.adStateObservedAt };
     rt.adStateObserveEvidence = evidence || null;
     // 当前状态由本轮只读证据建立 → 旧动作确认时间不得配对本状态
     rt.adStateConfirmedAt = null;
@@ -5093,7 +5294,8 @@ class Monitor {
 
   // ── 界面状态 ─────────────────────────────────────────────────────
   getStatus() {
-    const nowMs = this.nowFn();
+    this._snapshotSequence = (this._snapshotSequence || 0) + 1;
+    const nowMs = Number(this.nowFn());
     const today = shanghaiDate(nowMs);
     const shops = (this.config.shops || []).map((s) => {
       const rt = (this._runtimeMap && this._runtimeMap.get(s.id)) || {};
@@ -5110,7 +5312,8 @@ class Monitor {
       const enableRec = this.getEnablePhaseRecord(s.id, today);
       const thresholdCents = this._thresholdCents(s);
       // 同店同日有效投影：跨日/上一日数据不得把 ROI 提示带进今天。
-      const todayData = rt.lastData || null;
+      const view = displayReadings.project(rt, nowMs, 30);
+      const todayData = view.data;
       const todaySameDay = !!(todayData && todayData.businessDate === today);
       return {
         id: s.id,
@@ -5131,9 +5334,9 @@ class Monitor {
         // 读取失败结构化状态（完整原因 + 分类：retrying/read_failed/auth/timeout）。
         // 只用于如实展示与重试/扫码判定，绝不被当作 on/off 或成功证据。
         lastReadError: rt.lastReadError || null,
-        today: rt.lastData || null,
+        today: todayData,
         dataRefreshing: rt.dataRefreshing === true,
-        lastDataAt: rt.lastDataAt || (rt.lastData && rt.lastData.fetchedAt) || null,
+        ...view.fields,
         // 兼容门槛字段（无消耗门槛，恒 0/false）：只展示同店同日有效投影，不把 null 当 0 重算
         spendFloorCents: SPEND_FLOOR_CENTS,
         spendProtected: todaySameDay ? todayData.spendProtected === true : null,
@@ -5161,6 +5364,9 @@ class Monitor {
         ready: this.cfgResult.ready,
         pending: this.pending,
         configSource: this.cfgResult.sourcePath,
+        snapshotAt: new Date(nowMs).toISOString(),
+        snapshotSequence: this._snapshotSequence,
+        snapshotEpoch: performance.timeOrigin,
         clock: shanghaiClockText(nowMs),
         businessDate: today,
         monitor: {
@@ -5209,7 +5415,8 @@ class Monitor {
       // 紧凑多店铺行（主控制页直接消费；不含 Cookie/令牌/密钥）
       shopRows: (this.config.shops || []).filter((s) => s && s.deleted !== true).map((s) => {
         const rt = (this._runtimeMap && this._runtimeMap.get(s.id)) || {};
-        const t = rt.lastData || null;
+        const view = displayReadings.project(rt, nowMs, 30);
+        const t = view.data;
         const mr = this._mixedReconcileView(s.id);
         return {
           id: s.id,
@@ -5226,7 +5433,8 @@ class Monitor {
             mixedIsCompletion: false,
             unknownBlock: mr.unknownBlock,
           },
-          lastDataAt: rt.lastDataAt || (t && t.fetchedAt) || null,
+          ...view.fields,
+          legacyReadTime: isLegacySuccess(this._shopReadHistory.get(s.id)),
           readHistory: this._shopReadHistory.get(s.id) || null,
           costCents: t && t.costCents != null ? t.costCents : null,
           costText: t ? t.costText : null,

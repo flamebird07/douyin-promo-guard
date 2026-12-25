@@ -327,3 +327,24 @@ test('口径未收敛（值可读但全店未选中）耗尽窗口：同样留�
   assert.strictEqual(line.observe[1].saleAllActive, false, '观察行如实暴露口径状态');
   assert.strictEqual(stub.waitedMs(), FIXED_WAIT_MS + 10000);
 });
+
+test('R3 compass displayOnly: verified result and failure leave no checkpoint, screenshot or diagnostic', async () => {
+  let saves = 0;
+  const log = diagFile();
+  for (const fail of [false,true]) {
+    const stub = makeStub({probe: fail ? STUCK_PROBE : () => ({...OK_PROBE(),overviewTimestamp:'2026/12/24 10:11:00'})});
+    const reader = makeReader(stub,{displayOnly:true,orderDiagLog:log,sessionCheckpoint:async()=>{saves++;}});
+    const read = reader.readOrderSummary({shopCfg:SHOP_CFG});
+    if (fail) await assert.rejects(read);
+    else {
+      const result = await read;
+      assert.equal(result.valueCount,26);
+      assert.equal(require('../src/engine/display-readings').sourceTime(result.pageUpdatedAt),Date.parse('2026-12-24T02:11:00Z'));
+    }
+    assert.equal(stub.calls.closes,1);
+    assert.equal(stub.calls.screenshots.length,0);
+    assert.equal(stub.calls.factProbes,0);
+    assert.equal(fs.existsSync(log),false);
+    assert.equal(saves,0);
+  }
+});

@@ -114,6 +114,7 @@ class ChengfangRunner {
       try {
         writeback = await this._writebackSessionCookies(session, ctx);
       } catch (e) {
+        require('./cleanup-scope').unproven();
         // 回写异常绝不冒泡：单独记录，广告动作结果保持原样
         writeback = { ok: false, skipped: false, reason: `Cookie 回写异常（旧文件保留）: ${e.message}` };
         this.audit({ kind: 'cookie-writeback', shopId: ctx.shopId || null, ok: false, error: e.message });
@@ -123,7 +124,8 @@ class ChengfangRunner {
     try {
       if (typeof session.close === 'function') await session.close();
       else if (session.browser) await session.browser.close();
-    } catch (_) { /* 关闭失败不阻塞批次结果 */ }
+      if (session.browser?.isConnected?.() === true) require('./cleanup-scope').unproven();
+    } catch (_) { require('./cleanup-scope').unproven(); /* keep batch result */ }
     return writeback;
   }
 

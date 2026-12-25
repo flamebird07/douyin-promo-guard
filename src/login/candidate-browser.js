@@ -36,7 +36,12 @@ function createCandidateBrowserFactory(opts = {}) {
   // WeakSet：只按对象身份查重，不长期持有已关闭浏览器对象的强引用。
   const seen = new WeakSet();
   return async function launchCandidateBrowser() {
-    const browser = await launch();
+    let browser;
+    try { browser = await launch(); }
+    catch (error) {
+      require('../engine/cleanup-scope').unproven();
+      throw error;
+    }
     if (!browser || typeof browser.newContext !== 'function') {
       // 不可用首返（本次获取尚未成功拥有的对象）：拒绝前保守关闭；关闭未获证明必须
       // 如实带出——调用方据此停止链条，绝不静默重试。
@@ -76,6 +81,7 @@ async function closeBrowserProven(browser) {
   if (ok && typeof browser.isConnected === 'function') {
     try { if (browser.isConnected() !== false) ok = false; } catch (_) { ok = false; }
   }
+  if (!ok) require('../engine/cleanup-scope').unproven();
   return ok;
 }
 

@@ -307,6 +307,7 @@ function createDefaultCandidateVerifier(loginCfg, opts = {}) {
         }
       }
       if (!closeProven) {
+        require('../engine/cleanup-scope').unproven();
         latchReason = '被拒绝的候选浏览器实例关闭未获证明（close 异常或仍连接）：已闩锁停止恢复链，绝不带不确定收口进入下一候选';
         return { ok: false, classification: 'verify-error', stopChain: true, reason: '候选浏览器工厂返回不可用或重复/共享的浏览器实例（每个候选必须是全新独立进程），且该实例关闭未获证明：停止恢复链，不提升' };
       }
@@ -398,6 +399,7 @@ function createDefaultCandidateVerifier(loginCfg, opts = {}) {
       try { if (browser.isConnected() !== false) browserClosed = false; } catch (_) { browserClosed = false; }
     }
     if (!browserClosed) {
+      require('../engine/cleanup-scope').unproven();
       latchReason = '候选专用浏览器进程关闭未获证明（close 异常或仍连接）：停止恢复链，不提升、不进入下一候选';
       return { ok: false, classification: 'verify-error', stopChain: true, reason: latchReason };
     }
@@ -981,7 +983,7 @@ async function checkLoginByBrowser(loginCfg, cookieFilePath) {
     );
     return { loggedIn, url: page.url() };
   } finally {
-    await browser.close().catch(() => {});
+    await browser.close().catch(() => require('../engine/cleanup-scope').unproven());
   }
 }
 

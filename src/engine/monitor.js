@@ -1557,7 +1557,7 @@ class Monitor {
       // 2026-11-29 复审整改：现场采集默认关闭，仅当环境变量 PROMO_ORDER_DIAG=1 显式开启。
       orderReader = createCompassOrderReader({
         loginCfg: this.config.login, nowFn: this.nowFn, audit: (e) => this._audit(e), ...authRecovery,
-        ...(displayOnly ? {} : resolveOrderDiagOptions()),
+        ...(displayOnly ? { orderDiagLog: null } : resolveOrderDiagOptions()),
       });
     }
     return createCompositeReader({ costReader, orderReader, adReader });

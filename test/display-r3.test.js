@@ -179,8 +179,20 @@ test('R3 real cost adapter displayOnly successful passive result without side ef
   let closed=0,side=0;
   const reader=qc.createQianchuanCostReader({displayOnly:true,nowFn:()=>start,
     evidenceDir:makeTempDir(),sessionCheckpoint:()=>side++,audit:()=>side++,
-    openSession:async()=>({browser:{close:async()=>closed++},target:{screenshot:async()=>side++},
-      passive:{ok:true,scope:{businessDate:'2026-12-24'},parsed:{cents:3000},updatedAtRaw:'更新于：12-24 10:11'}})});
+    openSession:async()=>({
+      browser:{close:async()=>closed++},
+      target:{
+        screenshot:async()=>side++,
+        url:()=>qc.qianchuanHomeUrl({}),
+        async evaluate(fn,options){
+          if(options?.click)side++;
+          if(fn.name==='handleChengfangOverlayInPage')return {state:'none',present:false};
+          if(!String(fn).includes('summaryCard'))return null;
+          return {href:this.url(),period:['2026-12-24','2026-12-24'],
+            cardText:'账户整体消耗(元)30.00',updatedAtRaw:'更新于：12-24 10:11'};
+        },
+      },
+    })});
   const result=await reader.readCostSummary({shopCfg:{id:'sample'}});
   assert.equal(result.valueCents,3000);
   assert.equal(sourceTime(result.pageUpdatedAt),start-240000);

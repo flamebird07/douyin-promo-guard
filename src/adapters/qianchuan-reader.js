@@ -41,6 +41,7 @@ const { AuthError, DataGuardError } = require('../lib/errors');
 const { parseMoneyCents } = require('../lib/money');
 const { shanghaiDate } = require('../lib/time');
 const { resolveCookieFile, restoreDutyWorkCopy } = require('../login/session');
+const { shopNamesOf } = require('../login/session');
 const { buildAuthFailureSuffix } = require('../login/auth-failure-text');
 const { fingerprintFile } = require('../login/cookie-writeback');
 const { maskUrlQueries } = require('../lib/log');
@@ -1183,7 +1184,7 @@ async function openQianchuanHome(loginCfg, shopCfg, opts = {}) {
         // R51：自动 SSO 中转（/login/common → 首页，实测 ~30s）不得在 5s 处被判伪过期。
         // 空首页不代表登录完成；地址与可见身份均就绪才继续。
         // 上界到达才做登录正证据分类（真过期仍 AuthError；其余按导航事实 DataGuard）。
-        const settled = await waitForDoudianHomepageSettled(pg, opts);
+        const settled = await waitForDoudianHomepageSettled(pg, { ...opts, homeShopId: shopCfg.id, expectedShopNames: shopNamesOf(shopCfg) });
         return { ctx, pg, settled };
       } catch (e) {
         try { await ctx.close(); } catch (_) { /* 关闭失败不掩盖原始错误 */ }
@@ -1272,7 +1273,7 @@ async function openQianchuanHome(loginCfg, shopCfg, opts = {}) {
     let page = sess.pg;
     if (fail) {
       if (fail.kind === 'page-closed') {
-        throw new DataGuardError(`抖店主页面在自动登录收敛期内被关闭（最后地址 ${sess.settled.url ? maskUrlQueries(sess.settled.url) : '未知'}）；按导航事实处理，需人工核实`);
+        throw new DataGuardError(`抖店主页面在自动登录收敛期内被关闭；按导航事实处理，需人工核实`);
       }
       if (fail.kind === 'login') {
         // fix3：全候选不可用且对照店 checkLogin 已排除误判 → auth 结案，并把证据挂到
@@ -1288,14 +1289,14 @@ async function openQianchuanHome(loginCfg, shopCfg, opts = {}) {
         });
         const restoreNote = fail.restore ? suffix.restoreNote : '';
         const tail = suffix.tail;
-        const authErr = new AuthError(`登录失效：抖店页面在 ${sess.settled.attempts} 次有界收敛（上限 ${Math.round(sanitizePositiveMs(opts.settleTimeoutMs, DEFAULT_SETTLE_TIMEOUT_MS) / 1000)}s）后仍命中登录页地址或可见登录控件/表单（当前 ${maskUrlQueries(page.url())}）${tail}${restoreNote}`);
+        const authErr = new AuthError(`登录失效：抖店页面在 ${sess.settled.attempts} 次有界收敛（上限 ${Math.round(sanitizePositiveMs(opts.settleTimeoutMs, DEFAULT_SETTLE_TIMEOUT_MS) / 1000)}s）后仍命中登录页地址或可见登录控件/表单（当前 ${sess.settled.hint}）${tail}${restoreNote}`);
         if (fail.restore && fail.restore.policy === 'fix3-four') {
           // 即使未结案也随错误交付证据包（含四份健康表/判定），供值守审计与人工复核。
           authErr.authClosure = { authClosedOut: fail.restore.authClosedOut === true, evidence: fail.restore.evidence || null };
         }
         throw withLoginEvidence(authErr, fail.evidence);
       }
-      throw withLoginEvidence(new DataGuardError(`抖店主页面在有界自动登录收敛期内未到达首页（${sess.settled.attempts} 次探测，当前 ${maskUrlQueries(sess.settled.url || page.url())}）；未见登录正证据，按导航事实处理，需人工核实`), fail.evidence);
+      throw withLoginEvidence(new DataGuardError(`抖店主页面在有界自动登录收敛期内未到达首页就绪条件（${sess.settled.attempts} 次探测，${sess.settled.hint}）；未见登录正证据，按导航事实处理，需人工核实`), fail.evidence);
     }
     // S8 2026-10-26：千川账户视图阶段补齐同一四层恢复链。此前 ensureQianchuanAccountView
     // 在千川入口抛出的 AuthError 直接外抛，已保存的有效同店候选从未被尝试（已核读源码
@@ -1370,7 +1371,7 @@ async function openQianchuanHome(loginCfg, shopCfg, opts = {}) {
           const reopenFail = await classifySettleFailure(sess);
           qcFailure = reopenFail.kind === 'login'
             ? withLoginEvidence(new AuthError(`恢复重开后抖店登录仍失效（当前 ${maskUrlQueries(sess.pg.url())}）：本次恢复已结束，当前会话仍未通过验证`), reopenFail.evidence)
-            : withLoginEvidence(new DataGuardError(`恢复重开后抖店主页面在有界自动登录收敛期内未到达首页（当前 ${maskUrlQueries(sess.settled.url || sess.pg.url())}）；未见登录正证据，按导航事实处理，需人工核实`), reopenFail.evidence);
+            : withLoginEvidence(new DataGuardError(`恢复重开后抖店主页面在有界自动登录收敛期内未到达首页就绪条件（${sess.settled.attempts} 次探测，${sess.settled.hint}）；未见登录正证据，按导航事实处理，需人工核实`), reopenFail.evidence);
           break;
         }
         context = sess.ctx;

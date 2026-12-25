@@ -32,16 +32,77 @@ function isDoudianHomepageUrl(u) {
   return p.origin === `https://${HOME_HOST}` && /^\/ffa\/mshop\/homepage(?:\/index)?\/?$/.test(p.pathname);
 }
 
-function probeDoudianHomepageReadyInPage() {
-  const visible = el => {
-    const rect = el.getBoundingClientRect();
-    const style = getComputedStyle(el);
-    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-  };
+function probeDoudianHomepageReadyInPage(expected) {
+  function hidden(el) {
+    const r = el.getBoundingClientRect(), css = getComputedStyle(el);
+    if (css.display === 'none') return 'display-none';
+    if (css.visibility === 'hidden') return 'visibility-hidden';
+    if (!(r.width > 0 && r.height > 0)) return 'zero-size';
+    return null;
+  }
   const login = document.querySelectorAll('input[type="password"], input[placeholder*="手机"], input[placeholder*="验证码"], button, [class*="login"]');
-  if ([...login].some(el => visible(el) && (el.tagName === 'INPUT' || /^登录$/.test((el.textContent || '').trim())))) return false;
-  const names = document.querySelectorAll('[class*="index_userName"], [class*="index_headerShopName"]');
-  return [...names].some(el => visible(el) && (el.textContent || '').trim().length > 0);
+  const loginVisible = [...login].some(el => !hidden(el) &&
+    (el.tagName === 'INPUT' || /^登录$/.test((el.textContent || '').trim())));
+  const nodes = [...document.querySelectorAll('[class*="index_userName"], [class*="index_headerShopName"]')];
+  // 沿用原门禁。透明度、精确店名和新增阻挡项只作观察，不能替代下游身份核验。
+  const ready = !loginVisible && nodes.some(el => !hidden(el) && (el.textContent || '').trim());
+  let identity = 'unknown', blocker = 'none', opacityZero = false;
+  try {
+    const visible = nodes.filter(el => !hidden(el));
+    opacityZero = visible.some(el => getComputedStyle(el).opacity === '0');
+    const values = selector => visible.filter(el => el.matches(selector))
+      .map(el => (el.innerText || '').trim().split('\n')[0].trim()).filter(Boolean);
+    const primary = values('[class*="index_userName"]');
+    const names = new Set(primary.length ? primary : values('[class*="index_headerShopName"]'));
+    if (!nodes.length) identity = 'absent';
+    else if (!visible.length) identity = hidden(nodes[0]);
+    else if (!names.size) identity = 'empty';
+    else if (names.size > 1) identity = 'multiple';
+    else if (!expected?.length) identity = 'unchecked';
+    else identity = expected.includes([...names][0]) ? 'match' : 'mismatch';
+    for (const [code, selector] of [
+      ['captcha-frame', 'iframe[src*="captcha"]'], ['captcha-class', '[class*="captcha"]'],
+      ['verify-wrap', '[class*="verify-wrap"]'], ['dialog', '[role="dialog"]'], ['modal', '[aria-modal="true"]'],
+    ]) {
+      if ([...document.querySelectorAll(selector)].some(el => !hidden(el) &&
+        (!['dialog', 'modal'].includes(code) || /登录|安全验证|风控|验证码|滑块|访问异常/.test(el.innerText)))) {
+        blocker = code;
+        break;
+      }
+    }
+  } catch (_) { /* 诊断失败不改变原判定 */ }
+  return { ready, identity, loginVisible, blocker, opacityZero };
+}
+
+const labels = new Map(Object.entries({
+  absent: '没有找到店名节点', 'display-none': '店名节点未显示（display:none）',
+  'visibility-hidden': '店名节点被隐藏（visibility:hidden）', 'zero-size': '店名节点尺寸为零',
+  empty: '店名为空', multiple: '检测到多个店名', mismatch: '店名与配置不一致',
+  unchecked: '没有可比对的店名', match: '店名匹配', unknown: '无法确认页面状态',
+  navigation: '没有停留在受信首页', closed: '页面已关闭', changed: '探测时页面发生跳转',
+}));
+const blockers = new Map(Object.entries({
+  'captcha-frame': '验证码框', 'captcha-class': '验证码元素', 'verify-wrap': '验证区域',
+  dialog: '验证对话框', modal: '验证弹窗',
+}));
+
+// 只允许固定枚举和布尔值离开探针；不记录正文、实际名称、异常或 URL。
+function diagnosticOf(raw) {
+  return {
+    identity: labels.has(raw?.identity) ? raw.identity : 'unknown',
+    loginVisible: raw?.loginVisible === true,
+    blocker: blockers.has(raw?.blocker) ? raw.blocker : 'none',
+    opacityZero: raw?.opacityZero === true,
+  };
+}
+
+function homeHint(d) {
+  const hints = [];
+  if (d.loginVisible) hints.push('仍显示登录控件');
+  if (blockers.has(d.blocker)) hints.push('检测到' + blockers.get(d.blocker));
+  hints.push(labels.get(d.identity));
+  if (d.opacityZero) hints.push('店名节点透明');
+  return hints.join('，');
 }
 
 /** 归一化有限正毫秒：非有限（NaN/Infinity）或非正（0/负数）一律回落默认值（避免 0 造成零等待、
@@ -73,22 +134,42 @@ async function waitForDoudianHomepageSettled(page, opts = {}) {
   };
   let attempts = 0;
   let url = urlNow();
+  let diagnostic;
+  const finish = (ok, reason) => {
+    const hint = homeHint(diagnostic);
+    if (typeof opts.audit === 'function' && (!ok || diagnostic.blocker !== 'none' ||
+        diagnostic.opacityZero || ['multiple', 'mismatch'].includes(diagnostic.identity))) {
+      try {
+        const event = { kind: 'homepage-probe', shopId: opts.homeShopId, attempts, ready: ok, diagnostic, hint };
+        Promise.resolve(opts.audit(event)).catch(() => {});
+      } catch (_) { /* 审计不可改变结果 */ }
+    }
+    return { ok, url, attempts, diagnostic, hint, ...(ok ? { waited: attempts > 1 } : { reason }) };
+  };
   for (;;) {
     attempts += 1;
     url = urlNow();
-    if (pageClosed()) return { ok: false, reason: 'settle-page-closed', url, attempts };
+    if (pageClosed()) {
+      diagnostic = diagnosticOf({ identity: 'closed' });
+      return finish(false, 'settle-page-closed');
+    }
+    diagnostic = diagnosticOf({ identity: 'navigation' });
     if (isDoudianHomepageUrl(url)) {
-      let ready = false;
-      try { ready = await page.evaluate(probeDoudianHomepageReadyInPage); } catch (_) { ready = false; }
-      if (ready === true && !pageClosed() && urlNow() === url) {
-        return { ok: true, url, attempts, waited: attempts > 1 };
+      let raw;
+      try { raw = await page.evaluate(probeDoudianHomepageReadyInPage, opts.expectedShopNames); }
+      catch (_) { /* 上下文切换或读取失败，末次观察为未知 */ }
+      diagnostic = diagnosticOf(raw);
+      if (raw === true || raw?.ready === true) {
+        if (!pageClosed() && urlNow() === url) return finish(true);
+        diagnostic = diagnosticOf({ identity: 'changed' });
       }
     }
     if (attempts >= maxAttempts) break;              // 硬限次上界：冻结/回拨时钟下也收敛
-    if (!(nowFn() + intervalMs <= deadline)) break;  // 墙钟上界：不再空转
-    try { await sleep(intervalMs); } catch (_) { /* 页面关闭等：下一轮 pageClosed 收敛 */ }
+    const remaining = deadline - nowFn();
+    if (!(remaining > 0)) break;
+    try { await sleep(Math.min(intervalMs, remaining)); } catch (_) { /* 页面关闭等：下一轮 pageClosed 收敛 */ }
   }
-  return { ok: false, reason: 'settle-timeout', url, attempts };
+  return finish(false, 'settle-timeout');
 }
 
 /**

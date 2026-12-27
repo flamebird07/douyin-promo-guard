@@ -94,6 +94,13 @@ const FINAL_EXCLUSION_TEXT =
   + '控成本投放-全域投放计划将被删除（如有）。同时小店随心推订单将被终止，终止后不可恢复。 '
   + '若当前商品和抖音号已在全域投放，也可前往全域升级为乘方计划，升级后原有全域计划投放数据不受影响。';
 
+// 2026-12-26 经确认的新版互斥提示，保留逐字匹配与点击前复核。
+const FINAL_EXCLUSION_TEXT_V2 =
+  '为保证乘方投放的唯一性，温馨提示您: 乘方投放时，受互斥影响的放量投放-全域投放计划、'
+  + '控成本投放-全域投放计划将被删除（如有）。同时小店随心推订单将被终止，终止后不可恢复。 '
+  + '若商品和抖音号已在全域投放，若直接新建乘方计划，需要重新冷启动有掉量风险，并且全域计划中对应的部分商品和抖音号将被移除，全部升级后原全域计划将会被删除 '
+  + '强烈建议前往全域通过【一键升级】工具迁移乘方，原计划无缝升级，无需重新冷启。';
+
 const AUTO_PULL_MARK = '已存在自动拉取投放计划，添加后将会关闭自动拉取抖音号功能';
 const MIGRATION_MARK = '该商品已创建「全店托管」计划';
 const PRECHECK_MARK = '根据系统前置检测，当前商品可能审核不通过';
@@ -725,8 +732,8 @@ function classifyAddDialog(text, business) {
 function normalizeSpace(s) { return String(s || '').replace(/\s+/g, ''); }
 function matchFinalExclusionDialog(text) {
   const norm = normalizeSpace(text);
-  const expected = normalizeSpace(FINAL_EXCLUSION_TEXT);
-  return { known: norm === expected, exact: norm === expected };
+  const exact = [FINAL_EXCLUSION_TEXT, FINAL_EXCLUSION_TEXT_V2].some(copy => norm === normalizeSpace(copy));
+  return { known: exact, exact };
 }
 // getByText('确认发布') returns a SPAN today; its closest BUTTON is the real
 // semantic button. Resolve the button, never the span, so a span-guard failure
@@ -747,6 +754,7 @@ function canonicalManifest(plan) {
     accountId: String(plan.accountId),
     planName: String(plan.planName || ''),
     roi: plan.roi,
+    ...(plan.roiSource != null ? {roiSource: plan.roiSource} : {}),
     dailyBudget: plan.dailyBudget,
     commissionIncluded: plan.commissionIncluded === true,
     directPay: plan.directPay === true,
@@ -861,6 +869,7 @@ function freezePlan(prepared, opts) {
     businessDate,
     accountId: String(prepared.accountId || biz.accountId),
     roi: prepared.roi != null ? prepared.roi : biz.roi,
+    ...(prepared.roiSource === 'platform-24h' ? {roiSource: prepared.roiSource} : {}),
     dailyBudget: prepared.dailyBudget != null ? prepared.dailyBudget : biz.dailyBudget,
     commissionIncluded: prepared.commissionIncluded == null ? biz.commissionIncluded !== false : prepared.commissionIncluded !== false,
     directPay: prepared.directPay == null ? biz.directPay === true : prepared.directPay === true,
@@ -1831,7 +1840,11 @@ async function preparePlan(deps) {
   if (d.requireRealDrivers === true && (!boundAccounts || boundAccounts.length < 1)) {
     return { status: 'stopped', stage: 'account-binding', reason: 'no-approved-bind-targets', businessDate };
   }
+  if (d.useSuggestedRoi && !(Number.isFinite(configured?.suggestedRoi) && configured.suggestedRoi > 0)) {
+    return {status:'stopped', stage:'plan-settings', reason:'platform-suggested-roi-unavailable', businessDate};
+  }
   const frozen = await freezeReady(deps, finalIds, finalRows, businessDate, hints, configured && configured.planName, boundAccounts, {
+    ...(d.useSuggestedRoi ? {suggestedRoi:configured.suggestedRoi} : {}),
     productsPerPlan: effectiveCapacity,
     catalogExhaustedPartial,
   });
@@ -1852,6 +1865,7 @@ async function freezeReady(deps, selectedIds, mainRows, businessDate, cardHints,
     businessDate,
     accountId: biz.accountId,
     planName: configuredPlanName || d.planName || null,
+    ...(x.suggestedRoi != null ? {roi:x.suggestedRoi, roiSource:'platform-24h'} : {}),
     productIds: selectedIds,
     boundAccounts: boundAccounts && boundAccounts.length ? boundAccounts : undefined,
     disclosures: { migration, precheck, reviewFailed: [] },
@@ -1914,7 +1928,8 @@ async function publishConfirmedPlan(frozen, request, deps) {
   } else {
     dialog = await d.readFinalDialog();
   }
-  const match = matchFinalExclusionDialog(dialog && dialog.text);
+  const expectedText = dialog && dialog.text;
+  const match = matchFinalExclusionDialog(expectedText);
   if (!dialog || dialog.visible !== true || !match.known || request.acceptedDisclosures !== true) {
     return { status: 'stopped', stage: 'final-dialog-unknown', reason: 'unknown-or-new-final-dialog', clickResult };
   }
@@ -1929,7 +1944,7 @@ async function publishConfirmedPlan(frozen, request, deps) {
     return { status: 'unknown', stage: 'final-confirm-consumption', reason: 'final-confirm-consume-failed:' + (error && error.message), clickResult };
   }
   let finalClick;
-  try { finalClick = await d.clickFinalConfirm({ expectedText: FINAL_EXCLUSION_TEXT, confirmationId: frozen.confirmationId, manifestHash: frozen.manifestHash }); }
+  try { finalClick = await d.clickFinalConfirm({ expectedText, confirmationId: frozen.confirmationId, manifestHash: frozen.manifestHash }); }
   catch (error) { finalClick = { clicked: false, reason: 'dispatch-unknown:' + (error && error.message) }; }
   if (!finalClick || finalClick.clicked !== true) return { status: 'unknown', stage: 'final-confirm', reason: (finalClick && finalClick.reason) || 'final-confirm-not-confirmed', clickResult, finalClick };
   if (typeof d.recordFinalConfirmationOutcome === 'function') {
@@ -1987,7 +2002,7 @@ function resolveFinalConfirmButtonInPage() {
 }
 
 module.exports = {
-  BUSINESS, CATEGORY_TAB_ORDER, FINAL_EXCLUSION_TEXT,
+  BUSINESS, CATEGORY_TAB_ORDER, FINAL_EXCLUSION_TEXT, FINAL_EXCLUSION_TEXT_V2,
   bizOf, configuredTargets, isLegacyBusiness, approvedTargets,
   effectivePlanLimit,
   AUTO_PULL_MARK, MIGRATION_MARK, PRECHECK_MARK, REVIEW_FAILED_MARK,

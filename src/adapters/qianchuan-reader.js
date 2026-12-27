@@ -34,17 +34,20 @@
  * Cookie 只读加载；凭证零输出。closeAd 见 createQianchuanAdController（默认硬拒绝）。
  */
 
+const { createHash } = require('node:crypto');
 const fs = require('fs');
 const path = require('path');
 const { launchExecutableOption } = require('../login/browser-launch'); // MAC-1：edgePath 可选解析
 const { AuthError, DataGuardError } = require('../lib/errors');
 const { parseMoneyCents } = require('../lib/money');
-const { shanghaiDate } = require('../lib/time');
+const { shanghaiDate, shanghaiMs } = require('../lib/time');
 const { resolveCookieFile, restoreDutyWorkCopy } = require('../login/session');
+const { shopNamesOf } = require('../login/session');
 const { buildAuthFailureSuffix } = require('../login/auth-failure-text');
 const { fingerprintFile } = require('../login/cookie-writeback');
 const { maskUrlQueries } = require('../lib/log');
-const { checkpointQianchuanSessionCookies } = require('../login/session-cookie-checkpoint');
+const { checkpointQianchuanSessionCookies, discoverUnknownShopAccountId, probeQianchuanHeaderIdentityInPage } = require('../login/session-cookie-checkpoint');
+const passiveCostOnly = Symbol('passiveCostOnly');
 // COOKIE-PROCESS-ISOLATION-20261026：恢复候选专用独立浏览器进程工厂/关闭证明助手。
 const { createCandidateBrowserFactory, closeBrowserProven } = require('../login/candidate-browser');
 const { beginLauncherScope, runInLauncherScope, attestFromLauncherScope } = require('../lib/resource-attestation');
@@ -688,7 +691,7 @@ function withLoginEvidence(err, evidence) {
  * - 所有可见对话框都必须包含该关闭按钮；
  * - 弹窗文本（剔除控件自身文本）不得出现 删除/暂停/终止/确认/确定/提交/不可恢复/永久。
  */
-function readQianchuanAccountViewInPage(arg) {
+function readQianchuanAccountViewInPage(arg, getNativeListeners, retainBinding) {
   const tag = arg && typeof arg.tag === 'string' ? arg.tag : '';
   const wantClick = !!(arg && arg.click === true);
   const visible = el => {
@@ -712,6 +715,7 @@ function readQianchuanAccountViewInPage(arg) {
   const accountContent = [...document.querySelectorAll('[class*="summaryCard"]')]
     .some(el => visible(el) && (el.textContent || '').includes('账户整体消耗'));
   const popup = { present: false, safe: false, reason: 'none', closeTag: null, clicked: false };
+  let bindingTarget;
   // 只在完整契约校验通过后赋值；点击阶段只认这个已校验节点。
   let verifiedClose = null;
   // 弹窗识别必须独立于 shopView / switchPresent：遮挡再观察时，浮层下的店铺视图
@@ -747,6 +751,28 @@ function readQianchuanAccountViewInPage(arg) {
     popup.present = visibleCloses.length > 0 || dialogs.length > 0 || knownRootOrMaskVisible;
     const block = reason => { popup.safe = false; popup.reason = reason; };
     if (popup.present) {
+      let uniqueClose = closes.length === 1 ? closes[0] : null;
+      if (closes.length !== 1) {
+        const hiddenByDisplay = el => {
+          for (let cur = el; cur; cur = cur.parentElement) {
+            if (getComputedStyle(cur).display === 'none') return true;
+          }
+          return false;
+        };
+        const hiddenCloses = closes.filter(hiddenByDisplay);
+        popup.closeCounts = { total: closes.length, visible: visibleCloses.length, displayNone: hiddenCloses.length };
+        // 只排除已由 CSS 禁止渲染的独立副本。零尺寸、遮挡或同根的重复关闭钮仍有歧义。
+        if (visibleCloses.length === 1 && hiddenCloses.length === closes.length - 1) {
+          const candidate = visibleCloses[0];
+          const roots = [...document.querySelectorAll('.overall-release-modal-v2-wrap')];
+          const renderedRoots = roots.filter(root => !hiddenByDisplay(root));
+          if (renderedRoots.length === 1 && visible(renderedRoots[0]) &&
+              renderedRoots[0].contains(candidate) &&
+              hiddenCloses.every(close => !renderedRoots[0].contains(close))) {
+            uniqueClose = candidate;
+          }
+        }
+      }
       // Firefly's shop-data walkthrough has a closed shadow root. Escape dismisses
       // this step without selecting a control inside it.
       const tip = dialogs.length === 1 && dialogs[0];
@@ -754,12 +780,98 @@ function readQianchuanAccountViewInPage(arg) {
           tip.matches?.('.shepherd-element.shepherd-firefly-custom[role="dialog"][data-shepherd-step-id="shop-prom-data"][aria-describedby="shop-prom-data-description"]') &&
           tip.querySelector('.shepherd-content #shop-prom-data-description > firefly-react-content')) {
         popup.reason = 'shop-prom-data-guide';
-      } else if (closes.length !== 1) {
+      } else if (!uniqueClose) {
         block('close-not-unique');
+        if (closes.length === 0) {
+          // 只留同一快照的结构计数。疑似控件只用于诊断，不能成为关闭候选。
+          const roots = [...document.querySelectorAll('.overall-release-modal-v2-wrap')];
+          const masks = [...document.querySelectorAll('.mask')].filter(mask =>
+            visible(mask) && roots.some(root => root !== mask && root.contains(mask)));
+          const visibleRoots = roots.filter(visible);
+          const scopes = [...visibleRoots, ...dialogs, ...roots.filter(root =>
+            masks.some(mask => root.contains(mask)))];
+          const visibleInScope = selector => [...document.querySelectorAll(selector)].filter(el =>
+            scopes.some(scope => scope.contains(el)) && visible(el));
+          const buttons = visibleInScope('button');
+          const markerSelector = '.close-button, [aria-label="关闭"], [aria-label="close"]';
+          const markers = visibleInScope(markerSelector).filter(el => el.tagName !== 'BUTTON');
+          popup.zeroCloseStructure = {
+            dialogs: dialogs.length,
+            knownRoots: visibleRoots.length,
+            knownMasks: masks.length,
+            content: visibleInScope('.content').length,
+            closeLabelButtons: visibleInScope('button[aria-label="关闭"], button[aria-label="close"]').length,
+            closeMarkerNonButtons: markers.length,
+            closeIcons: visibleInScope('iconpark-icon[name="oc-icon-close"]').length,
+            marketingButtons: buttons.filter(el => ['投放乘方', '开启货款直投'].includes(textOf(el))).length,
+          };
+          if (dialogs.length > 0 && visibleRoots.length === 0) {
+            const dialogLimit = 3;
+            const nodeLimit = 32;
+            popup.unknownDialogFingerprint = {
+              version: 1,
+              moreDialogs: dialogs.length > dialogLimit,
+              dialogs: dialogs.slice(0, dialogLimit).map(dialog => {
+                // 广度优先采样含根的前 32 个元素。只输出固定类别、计数和存在性。
+                const nodes = [dialog];
+                const shape = {
+                  tag: ['DIV', 'SECTION', 'DIALOG'].includes(dialog.tagName) ? dialog.tagName : 'OTHER',
+                  roleDialog: dialog.getAttribute('role') === 'dialog',
+                  ariaModal: dialog.getAttribute('aria-modal') === 'true',
+                  labelled: dialog.hasAttribute('aria-label') || dialog.hasAttribute('aria-labelledby'),
+                  described: dialog.hasAttribute('aria-describedby'),
+                  shepherd: classHas(dialog, 'shepherd-element'),
+                  firefly: classHas(dialog, 'shepherd-firefly-custom'),
+                  moreNodes: false,
+                  buttons: 0,
+                  roleButtons: 0,
+                  fields: 0,
+                  links: 0,
+                  closeLabels: 0,
+                  closeClasses: 0,
+                  fireflyHosts: 0,
+                };
+                for (let i = 0; i < nodes.length; i += 1) {
+                  const node = nodes[i];
+                  const children = node.children;
+                  const room = nodeLimit - nodes.length;
+                  if (children.length > room) shape.moreNodes = true;
+                  for (let j = 0; j < Math.min(children.length, room); j += 1) nodes.push(children[j]);
+                  if (!visible(node)) continue;
+                  const type = node.tagName;
+                  if (type === 'BUTTON') shape.buttons += 1;
+                  if (type !== 'BUTTON' && node.getAttribute('role') === 'button') shape.roleButtons += 1;
+                  if (['INPUT', 'SELECT', 'TEXTAREA'].includes(type)) shape.fields += 1;
+                  if (type === 'A' && node.hasAttribute('href')) shape.links += 1;
+                  if (['关闭', 'close'].includes(node.getAttribute('aria-label'))) shape.closeLabels += 1;
+                  if (classHas(node, 'close-button')) shape.closeClasses += 1;
+                  if (type === 'FIREFLY-REACT-CONTENT') shape.fireflyHosts += 1;
+                }
+                return shape;
+              }),
+            };
+            const [dialog] = dialogs;
+            const [first, second] = buttons;
+            const [shape] = popup.unknownDialogFingerprint.dialogs;
+            const secondText = textOf(second);
+            // 仅对现场形态取证。这些节点不能被赋给 verifiedClose。
+            if (dialogs.length === 1 && masks.length === 0 && shape.ariaModal &&
+                !shape.shepherd && !shape.firefly && shape.fireflyHosts === 0 &&
+                buttons.length === 2 && markers.length === 2 &&
+                dialog.contains(first) && dialog.contains(second) &&
+                markers.every(marker => first.contains(marker)) &&
+                textOf(first) === '' && secondText !== '' && !/^(?:x|×|关闭|close)$/i.test(secondText) &&
+                ['关闭', 'close'].includes(first.getAttribute('aria-label')) &&
+                !first.hasAttribute('aria-labelledby') && first.getAttribute('type') === 'button' &&
+                !first.form && !insideForm(first) && !first.disabled && !first.matches?.(':disabled')) {
+              bindingTarget = { dialog, first, second, markers };
+            }
+          }
+        }
       } else if (visibleCloses.length !== 1) {
         block('close-not-visible-unique');
       } else {
-        const close = closes[0];
+        const close = uniqueClose;
         const content = close.parentElement;
         if (!content || !classHas(content, 'content') || !visible(content)) {
           block('content-not-verified');
@@ -857,7 +969,828 @@ function readQianchuanAccountViewInPage(arg) {
     }
     try { verifiedClose.removeAttribute('data-qc-popup-close'); } catch (_) { /* 清理失败不影响结论 */ }
   }
-  return { href: location.href, shopView, switchPresent, accountContent, popup };
+  const view = { href: location.href, shopView, switchPresent, accountContent, popup };
+  if (arg?.passiveCost === true) {
+    // 同一次 evaluate 内在原判定结束后取形态。只回传结构、枚举和计数。
+    const labels = ['账户整体消耗', '乘方计划消耗', '标准投放消耗', '全域投放消耗', '品牌投放消耗'];
+    const finish = (exit, item) => {
+      view.sample = { exit, item };
+      try {
+        const find = name => [...document.querySelectorAll('[class*="' + name + '"]')];
+        const headers = find('shop-name');
+        const cards = find('summaryCard');
+        const matches = labels.map(label => cards.filter(node => textOf(node).includes(label)));
+        Object.assign(view.sample, {
+          pickers: find('report-shortcuts-datepicker').length, headers: headers.length,
+          idHeaders: headers.filter(node => /ID[:：]/.test(textOf(node))).length,
+          refresh: find('refreshTime').length, cards: cards.length, hits: matches.map(list => list.length)
+        });
+        // 类名变化时仅定位标签文本所在元素，不参与 unique 或等待。
+        const sources = matches.map(list => list.slice(-3));
+        if (sources.some(list => !list.length) && document.createTreeWalker) {
+          const walker = document.createTreeWalker(document.body, 4);
+          for (let n = 0; n < 3000; n++) {
+            const leaf = walker.nextNode();
+            if (!leaf) break;
+            const parent = leaf.parentElement;
+            if (!parent || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(parent.tagName)) continue;
+            labels.forEach((label, i) => {
+              if (!matches[i].length && sources[i].length < 3 && leaf.data.includes(label)) sources[i].push(parent);
+            });
+          }
+        }
+        // 仅保留布局词，CSS 模块随机后缀脱敏。未知业务类不回显。
+        const layout = /^(?:summary|card|group|wrap|wrapper|container|row|col|box|list|item|content|data|report|overview|panel|flex|grid|section|outer|inner|body|root|main|index|layout|title|value|metric|dashboard|finance|cost|total|detail|ant|arco|byted|auxo|[-_]){1,12}$/i;
+        const classes = node => String(node.className || '').split(/\s+/).filter(Boolean).slice(0, 5)
+          .map(c => {
+            if (c.length > 64) return '?';
+            if (layout.test(c)) return c;
+            const stem = c.replace(/[-_]+[a-zA-Z0-9]{3,12}$/, '');
+            return layout.test(stem) ? stem + '-?' : '?';
+          });
+        const nodes = new Map();
+        const describe = node => {
+          if (nodes.has(node)) return nodes.get(node);
+          if (nodes.size >= 32) return -1;
+          const id = nodes.size;
+          nodes.set(node, id);
+          const text = String(node.innerText || '');
+          const units = labels.map(label => {
+            const pos = text.indexOf(label);
+            if (pos < 0) return '-';
+            const unit = /^(\s*)[（(]元[）)]/.exec(text.slice(pos + label.length));
+            return !unit ? '?' : /[\r\n]/.test(unit[1]) ? 'N' : unit[1] ? 'S' : 'I';
+          }).join('');
+          const separators = [...text.matchAll(/[=＝+＋](?=\s*(?:账户整体|乘方计划|标准投放|全域投放|品牌投放)消耗)/g)]
+            .slice(0, 8).map(m => m[0]).join('');
+          view.sample.nodes.push({ classes: classes(node), units, separators });
+          return id;
+        };
+        view.sample.nodes = [];
+        view.sample.paths = sources.map(list => list.map(node => {
+          const path = [];
+          for (let i = 0; node && node !== document.body && i < 4; i++, node = node.parentElement) {
+            path.push(describe(node));
+          }
+          return path;
+        }));
+      } catch (_) { view.sample.partial = true; }
+      return view;
+    };
+    if (!bindingTarget || shopView || switchPresent || popup.reason !== 'close-not-unique') {
+      return finish(!bindingTarget ? 'binding' : shopView ? 'shop-view' : switchPresent ? 'switch' : 'popup');
+    }
+    const { dialog } = bindingTarget;
+    const [shape] = popup.unknownDialogFingerprint.dialogs;
+    const counts = popup.zeroCloseStructure;
+    if (shape.tag !== 'DIV' || !shape.roleDialog || !shape.labelled || shape.described || shape.moreNodes ||
+        shape.roleButtons || shape.fields || shape.links || shape.closeLabels !== 3 || shape.closeClasses ||
+        counts.content || counts.closeLabelButtons !== 1 || counts.closeIcons || counts.marketingButtons) return finish('dialog-shape');
+    const outside = node => visible(node) && !dialog.contains(node) && !node.contains(dialog);
+    const unique = (selector, pattern) => {
+      const nodes = [...document.querySelectorAll(selector)].filter(node => pattern.test(textOf(node)));
+      return nodes.length === 1 && outside(nodes[0]) ? nodes[0] : null;
+    };
+    const picker = unique('[class*="report-shortcuts-datepicker"]', /.*/);
+    const inputs = picker ? [...picker.querySelectorAll('input')] : [];
+    const header = unique('[class*="shop-name"]', /ID[:：]/);
+    const ids = [...(header?.innerText || '').matchAll(/ID[:：]\s*(\d{8,20})(?!\d)/g)];
+    const updated = unique('[class*="refreshTime"]', /.*/);
+    const login = [...document.querySelectorAll('input[type="password"], input[placeholder*="手机"], input[placeholder*="账号"], input[placeholder*="验证码"], button, [class*="login"]')]
+      .some(node => visible(node) && (node.tagName === 'INPUT' || /^登\s*录$/.test(textOf(node))));
+    if (login) return finish('login');
+    if (inputs.length !== 2) return finish(picker ? 'input-count' : 'picker');
+    if (!inputs.every(outside)) return finish('input-outside');
+    if (ids.length !== 1) return finish(header ? 'id-count' : 'header');
+    if (!updated) return finish('refresh');
+    // 仅允许等待尚未挂载的账户卡。隐藏、重复、弹窗内或格式异常的卡仍立即拒绝。
+    if (!accountContent) {
+      if (![...document.querySelectorAll('[class*="summaryCard"]')].some(node => textOf(node).includes('账户整体消耗'))) {
+        view.waitForAccountCard = true;
+      }
+      return finish(view.waitForAccountCard ? 'account-absent' : 'account-hidden');
+    }
+    const breakdown = [];
+    let cardText;
+    for (const item of labels) {
+      const card = unique('[class*="summaryCard"]', new RegExp(item));
+      if (!card) return finish('card-unique-outside', item);
+      const text = card.innerText.replace(/\s+/g, ' ').trim();
+      const match = /^(.+?)\(元\)\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)(?=\s|相比|$)/.exec(text);
+      if (!match) return finish('card-format', item);
+      if (match[1] !== item) return finish('card-title', item);
+      if (text.split(item).length !== 2) return finish('card-repeat', item);
+      if (!cardText) cardText = text;
+      breakdown.push({ item, raw: match[2] });
+    }
+    view.cost = { accountId: ids[0][1], period: inputs.map(input => input.value), updatedAtRaw: updated.innerText.trim(), cardText, breakdown };
+    return finish('cost');
+  }
+  if (!bindingTarget) return view;
+  return captureBinding(bindingTarget).then(binding => {
+    popup.unknownDialogBinding = binding;
+    return view;
+  }, () => {
+    popup.unknownDialogBinding = { version: 2, status: 'unavailable', reason: 'binding-capture-failed' };
+    return view;
+  });
+
+  async function captureBinding({ dialog, first, second, markers }) {
+    // 首次 await 前收齐同一个 DOM/React 快照。只输出受限源码前缀及静态摘要。
+    const encoder = new TextEncoder();
+    const fingerprints = [];
+    const callbackIds = new Map();
+    const callbacks = [];
+    const callbackPrefixes = [];
+    let callbackLimit = false;
+    const digest = async value => {
+      const bytes = await crypto.subtle.digest('SHA-256', encoder.encode(value));
+      return Array.from(new Uint8Array(bytes, 0, 16), b => b.toString(16).padStart(2, '0')).join('');
+    };
+    const fingerprint = (out, key, value, limit) => {
+      if (typeof value !== 'string' || !value) return;
+      if (value.length > limit) out[key] = 'oversize';
+      else fingerprints.push(digest(value).then(hash => { out[key] = hash; }));
+    };
+    const own = (obj, key) => obj && Object.getOwnPropertyDescriptor(obj, key)?.value;
+    const reactSlot = (obj, prefix) => {
+      const key = Object.getOwnPropertyNames(obj).find(name => name.startsWith(prefix));
+      return key ? own(obj, key) : undefined;
+    };
+    const reactProps = el => reactSlot(el, '__reactProps$') || reactSlot(el, '__reactEventHandlers$');
+    const sourceOf = fn => Function.prototype.toString.call(fn);
+    const callbackId = fn => {
+      if (typeof fn !== 'function') return undefined;
+      if (callbackIds.has(fn)) return callbackIds.get(fn);
+      if (callbacks.length >= 48) {
+        callbackLimit = true;
+        return undefined;
+      }
+      const id = callbacks.length;
+      callbackIds.set(fn, id);
+      const source = sourceOf(fn);
+      const record = { sourceLength: source.length, sourceTruncated: true };
+      if (source.endsWith('{ [native code] }')) {
+        record.opaque = true;
+        record.sourceOmitted = 'opaque';
+      } else {
+        if (id < 6) fingerprints.push(digest(source).then(hash => { record.source = hash; }));
+        else fingerprint(record, 'source', source, 65536);
+        if (id < 6) {
+          // 遇到可能含凭证的字面量、注释、转义或查询片段就停止。只读取函数表示，不读取闭包值。
+          const head = source.slice(0, 1025);
+          const boundary = head.search(/['"`/\\?#]|[^\x09\x0a\x0d\x20-\x7e]|\b\d{6,}|[\w$]{32,}|\b(?:cookie|token|secret|password|passwd|pwd|api_?key|session_?id|sessionid_ss|ttwid|csrf|authorization)\s*[:=]/i);
+          callbackPrefixes[id] = head.slice(0, boundary < 0 ? 1024 : Math.min(boundary, 1024));
+          if (boundary >= 0 && boundary < 1024) record.sourceOmitted = 'privacy';
+        } else {
+          record.sourceOmitted = 'callback-budget';
+        }
+      }
+      callbacks.push(record);
+      return id;
+    };
+    const handlerKeys = ['onClick', 'onClickCapture', 'onClose', 'onCancel', 'onDismiss', 'onOpenChange', 'onVisibleChange'];
+    const handlers = props => {
+      const result = {};
+      for (const key of handlerKeys) {
+        const id = callbackId(own(props, key));
+        if (id !== undefined) result[key] = id;
+      }
+      return Object.keys(result).length ? result : undefined;
+    };
+    const safePath = url => /^\/home\/?$/.test(url.pathname) ? url.pathname : 'other';
+    const page = new URL(location.href);
+    const assets = new Map();
+    let assetsLimited = false;
+    const addScript = (src, kind) => {
+      if (typeof src !== 'string' || src.length > 4096) return;
+      let url;
+      try { url = new URL(src, page); } catch (_) { return; }
+      if (!['http:', 'https:'].includes(url.protocol)) return;
+      const path = url.origin + url.pathname;
+      if (assets.has(path)) {
+        assets.get(path)[kind] = true;
+      } else if (assets.size >= (kind === 'dom' ? 16 : 40)) {
+        assetsLimited = true;
+      } else {
+        const asset = { [kind]: true };
+        fingerprint(asset, 'path', path, 4096);
+        assets.set(path, asset);
+      }
+    };
+    const scripts = document.querySelectorAll('script[src]');
+    for (let i = 0; i < Math.min(64, scripts.length); i += 1) addScript(scripts[i].getAttribute('src'), 'dom');
+    const resources = performance.getEntriesByType('resource');
+    // 动态 chunk 往往在后段，先取最近的一段 Resource Timing。
+    for (let i = resources.length - 1; i >= Math.max(0, resources.length - 256); i -= 1) {
+      if (resources[i].initiatorType === 'script') addScript(resources[i].name, 'timing');
+    }
+
+    const tagOf = el => ['BUTTON', 'DIV', 'SECTION', 'DIALOG', 'SPAN', 'svg', 'path', 'BODY', 'HTML']
+      .includes(el.tagName) ? el.tagName : 'OTHER';
+    const childIndex = el => {
+      let index = 0;
+      for (let prev = el.previousElementSibling; prev; prev = prev.previousElementSibling) {
+        if (++index === 128) return null;
+      }
+      return index;
+    };
+    const domOnClick = (node, prototype) => {
+      const ownDescriptor = Object.getOwnPropertyDescriptor(node, 'onclick');
+      // 跳过节点上的自定义 getter。仅在没有遮蔽属性时读取浏览器的 DOM0 槽。
+      if (ownDescriptor) return callbackId(ownDescriptor.value);
+      const getter = prototype && Object.getOwnPropertyDescriptor(prototype, 'onclick')?.get;
+      return callbackId(getter?.call(node));
+    };
+    const nodeRecord = el => {
+      const inlineClick = el.hasAttribute('onclick');
+      const prototype = [globalThis.HTMLElement, globalThis.SVGElement, globalThis.MathMLElement]
+        .find(type => type && el instanceof type)?.prototype;
+      const record = {
+        tag: tagOf(el), index: childIndex(el), inlineClick,
+        // 有 inline 属性时不读 onclick getter，以免浏览器惰性编译它。
+        domOnClick: inlineClick ? undefined : domOnClick(el, prototype),
+        react: handlers(reactProps(el)),
+        reactDelegation: reactSlot(el, '_reactListening') === true,
+      };
+      if (inlineClick) fingerprint(record, 'inlineSource', el.getAttribute('onclick'), 4096);
+      if (el === dialog || el === first || markers.includes(el)) {
+        fingerprint(record, 'classes', el.getAttribute('class'), 1024);
+        const label = el.getAttribute('aria-label');
+        record.closeLabel = label === '关闭' ? 'zh' : label === 'close' ? 'en' : 'none';
+        record.closeClass = classHas(el, 'close-button');
+      }
+      return record;
+    };
+    const domChain = (el, stop) => {
+      const nodes = [];
+      let cur = el;
+      while (cur && cur !== stop && nodes.length < 24) {
+        nodes.push(cur);
+        cur = cur.parentElement;
+      }
+      return { nodes, complete: cur === stop };
+    };
+    const buttonChain = domChain(first, null);
+    const liveProps = reactProps(first);
+    const onClick = own(liveProps, 'onClick');
+    const retain = typeof retainBinding === 'function' && typeof onClick === 'function' &&
+      sourceOf(onClick) === 'function H(n){null==I||I(n)}';
+    const listenerRefs = [];
+    let listenerRefsLimited = false;
+    const markerChains = markers.map(marker => {
+      const chain = domChain(marker, first);
+      return { complete: chain.complete, nodes: chain.nodes.map(nodeRecord) };
+    });
+    const dom = {
+      dialogAt: buttonChain.nodes.indexOf(dialog),
+      complete: buttonChain.complete,
+      buttonToRoot: buttonChain.nodes.map(nodeRecord),
+      markersToButton: markerChains,
+      documentDelegation: reactSlot(document, '_reactListening') === true,
+      documentOnClick: domOnClick(document, globalThis.Document?.prototype),
+      windowOnClick: typeof window === 'undefined' ? undefined : domOnClick(window, globalThis.Window?.prototype),
+      unlistedNativeListeners: 'unobservable',
+    };
+    const native = { status: 'unavailable', reason: 'page-evaluate-has-no-listener-api' };
+    if (typeof getNativeListeners === 'function') {
+      const nodes = [...buttonChain.nodes, document, globalThis.window];
+      native.status = 'captured';
+      delete native.reason;
+      native.listeners = [];
+      let inspected = 0;
+      if (!buttonChain.complete || first.getRootNode?.() !== document) native.limited = 'dom-path';
+      for (const [index, node] of nodes.entries()) {
+        const at = index < buttonChain.nodes.length ? index : (node === document ? 'document' : 'window');
+        try {
+          const list = getNativeListeners(node).click || [];
+          inspected += 1;
+          for (const [listenerIndex, item] of list.entries()) {
+            const listener = own(item, 'listener');
+            const capture = own(item, 'useCapture') === true;
+            // 为 document/window 留独立预算，祖先代理监听不能占满全程配额。
+            const retainListener = retain && (typeof at === 'number' ?
+              listenerRefs.length < 24 : listenerIndex < 8);
+            if (retainListener) listenerRefs.push({ at, capture, listener });
+            else if (retain) listenerRefsLimited = true;
+            if (native.listeners.length >= 16) {
+              native.limited = 'listener-limit';
+              if (!retainListener) break;
+              continue;
+            }
+            const entry = { at, capture };
+            if (typeof listener === 'function') {
+              const source = sourceOf(listener);
+              fingerprints.push(digest(source).then(hash => { entry.source = hash; }));
+            }
+            else entry.source = 'unavailable';
+            native.listeners.push(entry);
+          }
+        } catch (_) {
+          native.limited = 'listener-query-failed';
+          listenerRefsLimited = true;
+        }
+      }
+      if (inspected === 0) {
+        native.status = 'unavailable';
+        native.reason = 'cdp-listener-query-failed';
+      } else {
+        dom.unlistedNativeListeners = native.limited ? 'partial' : 'enumerated';
+      }
+    }
+    dom.nativeClick = native;
+
+    let fiber = reactSlot(first, '__reactFiber$') || reactSlot(first, '__reactInternalInstance$');
+    const alternate = own(fiber, 'alternate');
+    if (liveProps && own(fiber, 'memoizedProps') !== liveProps &&
+        own(alternate, 'memoizedProps') === liveProps) fiber = alternate;
+    const react = {
+      hostPropsMatch: !!liveProps && own(fiber, 'memoizedProps') === liveProps,
+      rootCurrent: null,
+      buttonToRoot: [],
+      termination: 'no-button-fiber',
+    };
+    const seen = new Set();
+    const fiberRefs = [];
+    while (fiber) {
+      if (seen.has(fiber) || seen.size >= 128) {
+        react.termination = seen.has(fiber) ? 'return-cycle' : 'frame-limit';
+        break;
+      }
+      seen.add(fiber);
+      const stateNode = own(fiber, 'stateNode');
+      const kind = own(fiber, 'tag');
+      if (retain) fiberRefs.push(fiber, own(fiber, 'memoizedProps'), stateNode, kind);
+      const type = own(fiber, 'type');
+      const component = typeof type === 'function' ? type : own(type, 'render') || own(type, 'type');
+      const frame = {
+        kind: Number.isInteger(kind) && kind >= 0 && kind <= 64 ? kind : null,
+        domAt: buttonChain.nodes.indexOf(stateNode),
+        dialog: stateNode === dialog,
+        handlers: handlers(own(fiber, 'memoizedProps')),
+      };
+      if (typeof component === 'function') fingerprint(frame, 'component', sourceOf(component), 65536);
+      react.buttonToRoot.push(frame);
+      if (kind === 3) {
+        const current = own(stateNode, 'current');
+        react.termination = 'host-root';
+        react.rootCurrent = current ? current === fiber : null;
+        react.rootCurrentIdentity = !current ? 'unavailable' :
+          current === fiber ? 'same-fiber' : current === own(fiber, 'alternate') ? 'alternate' : 'other';
+        break;
+      }
+      const parent = Object.getOwnPropertyDescriptor(fiber, 'return');
+      if (!parent || !parent.value || typeof parent.value !== 'object') {
+        react.termination = !parent ? 'return-missing' : !('value' in parent) ? 'return-accessor' :
+          parent.value == null ? 'return-ended-before-host-root' : 'return-invalid';
+        break;
+      }
+      fiber = parent.value;
+    }
+    react.truncated = ['return-cycle', 'frame-limit'].includes(react.termination);
+    const result = {
+      version: 2, status: 'captured', path: safePath(page),
+      build: { scripts: [...assets.values()], limited: assetsLimited || scripts.length > 64 || resources.length > 256 },
+      firstButton: {
+        index: 0, textKind: 'empty', ariaLabelKind: 'close', labelledBy: false,
+        type: 'button', formAssociated: false, disabled: false, descendantMarkers: markers.length,
+      },
+      dom, react, callbacks, callbackLimit,
+    };
+    // 回调编号复用本次快照的 v2 Map。额外的原生监听采用独立编号，避免同源码异对象混淆。
+    const keep = retain && react.hostPropsMatch && react.rootCurrent === true &&
+      dom.buttonToRoot[0].react?.onClick === 1 && react.buttonToRoot[0].domAt === 0 &&
+      react.buttonToRoot[0].handlers?.onClick === 1;
+    if (keep) {
+      const nativeIds = new Map();
+      const sources = [];
+      const entries = listenerRefs.map(({ at, capture, listener }) => {
+        if (typeof listener !== 'function') return [at, Number(capture), null];
+        if (callbackIds.has(listener)) return [at, Number(capture), callbackIds.get(listener)];
+        if (!nativeIds.has(listener)) {
+          const index = sources.length;
+          nativeIds.set(listener, index);
+          sources.push(null);
+          fingerprints.push(digest(sourceOf(listener)).then(hash => { sources[index] = hash; }));
+        }
+        return [at, Number(capture), -1 - nativeIds.get(listener)];
+      });
+      const clicks = frames => frames.flatMap((frame, at) => {
+        const props = frame?.react ?? frame?.handlers;
+        return props?.onClick === undefined && props?.onClickCapture === undefined ? [] :
+          [[at, props.onClick ?? null, props.onClickCapture ?? null]];
+      });
+      const propagation = {
+        dom: clicks(dom.buttonToRoot),
+        fiber: clicks(react.buttonToRoot),
+        portals: react.buttonToRoot.flatMap((frame, index) => frame.kind === 4 ? [index] : []),
+        reactLimited: callbackLimit || !buttonChain.complete,
+        native: { entries, sources, limited: listenerRefsLimited || !buttonChain.complete ||
+          first.getRootNode?.() !== document || native.status !== 'captured' },
+      };
+      // 此引用数组只在本次 CDP 对象内使用。审计只取得可序列化的摘要与编号。
+      const refs = [document, dialog, first, second, ...markers, ...buttonChain.nodes,
+        ...fiberRefs, ...callbackIds.keys(), ...listenerRefs.flatMap(x => [x.at, x.capture, x.listener])];
+      // 同时核对监听所处位置及 React handler 键，防止同一组函数被换绑。
+      const shape = JSON.stringify([dom, react]);
+      retainBinding({ refs, shape, propagation, onClick,
+        callbacks: [...callbackIds.keys()].slice(0, 6) });
+    }
+    await Promise.all(fingerprints);
+    // 同时计入 reason 作为审计 JSON 字符串时的转义，留出结构、指纹和外层字段空间。
+    const encodedSize = () => encoder.encode(JSON.stringify(JSON.stringify(result))).length;
+    const budget = keep ? 10500 : 13824;
+    if (encodedSize() > budget && react.buttonToRoot.length > 24) {
+      react.tailKinds = react.buttonToRoot.splice(24).map(frame => frame.kind);
+    }
+    if (encodedSize() > budget && result.build.scripts.length) {
+      result.build.scripts = [];
+      result.build.limited = true;
+    }
+    if (encodedSize() > budget && native.listeners?.length) {
+      native.listeners = [];
+      native.limited = 'audit-budget';
+      dom.unlistedNativeListeners = 'partial';
+    }
+    for (const chain of [...dom.markersToButton, dom]) {
+      const nodes = chain.nodes || chain.buttonToRoot;
+      while (encodedSize() > budget && nodes.length > 1) {
+        nodes.pop();
+        chain.omittedNodes = (chain.omittedNodes || 0) + 1;
+        chain.complete = false;
+      }
+    }
+    while (encodedSize() > budget && react.buttonToRoot.length > 1) {
+      (react.tailKinds ??= []).unshift(react.buttonToRoot.pop().kind);
+    }
+    for (const [id, prefix] of callbackPrefixes.entries()) {
+      if (prefix === undefined) continue;
+      const record = callbacks[id];
+      const remaining = Math.max(0, Math.floor((budget - encodedSize()) / (callbackPrefixes.length - id)));
+      // 预留字段名、引号及额外的 JSON 转义空间。
+      if (remaining < 64) {
+        record.sourceOmitted = 'audit-budget';
+        continue;
+      }
+      record.sourcePrefix = prefix.slice(0, Math.floor((remaining - 64) / 3));
+      record.sourceTruncated = record.sourcePrefix.length !== record.sourceLength;
+      if (record.sourcePrefix.length < prefix.length) record.sourceOmitted = 'audit-budget';
+      else if (record.sourceTruncated && !record.sourceOmitted) record.sourceOmitted = 'prefix-limit';
+    }
+    return result;
+  }
+}
+
+const closureDigest = source => createHash('sha256').update(source).digest('hex');
+
+async function inspectUnknownDialogClosure(session, objectId, group) {
+  const properties = async id => {
+    if (!id) throw new Error('missing CDP object');
+    const result = await session.send('Runtime.getProperties', {
+      objectId: id, ownProperties: true, generatePreview: false,
+    });
+    if (result.exceptionDetails) throw new Error('unreadable CDP object');
+    return result;
+  };
+  const field = (items, name) => items?.find(item => item.name === name)?.value;
+  const call = async (id, functionDeclaration, args = []) => {
+    const { result, exceptionDetails } = await session.send('Runtime.callFunctionOn', {
+      objectId: id, functionDeclaration, arguments: args, objectGroup: group,
+      returnByValue: true, silent: true, throwOnSideEffect: true,
+    });
+    if (exceptionDetails) throw new Error('CDP read failed');
+    return result?.value;
+  };
+  const lexical = async (internal, name) => {
+    const scopes = await properties(field(internal, '[[Scopes]]')?.objectId);
+    const ordered = scopes.result.filter(item => /^\d+$/.test(item.name))
+      .sort((a, b) => Number(a.name) - Number(b.name));
+    for (const entry of ordered.slice(0, 8)) {
+      const scope = entry.value;
+      // 遇到动态解析或全局作用域就停止，不替 lexical I 猜全局同名值。
+      if (!/^(?:Closure|Block|Script|Module|Eval)(?: |$)/.test(scope?.description || '')) break;
+      const { result } = await properties(scope.objectId);
+      const item = result.find(prop => prop.name === name);
+      if (item) return item.value;
+    }
+    return undefined;
+  };
+  const snapshot = (await properties(objectId)).result;
+  const wrapper = field(snapshot, 'onClick');
+  if (!wrapper?.objectId) return undefined;
+  const callbacks = field(snapshot, 'callbacks').objectId;
+  const internal = (await properties(wrapper.objectId)).internalProperties;
+  const binding = await lexical(internal, 'I');
+  if (!binding) return { status: 'unavailable', reason: 'lexical-I-unreadable' };
+
+  let debuggerEnabled = false;
+  const scripts = new Map();
+  const summarize = async value => {
+    if (value.subtype === 'null') return { record: { type: 'null' } };
+    if (value.type !== 'function') return { record: { type: 'other', valueType: value.type } };
+    const source = await call(value.objectId, 'function () { return Function.prototype.toString.call(this); }');
+    if (typeof source !== 'string') throw new Error('function source unavailable');
+    const head = source.slice(0, 160);
+    const boundary = head.search(/['"`/\\?#]|[^\x09\x0a\x0d\x20-\x7e]|\b\d{6,}|[\w$]{32,}|\b(?:cookie|token|secret|password|passwd|pwd|api_?key|session_?id|sessionid_ss|ttwid|csrf|authorization)\s*[:=]/i);
+    const prefix = boundary < 0 ? head : head.slice(0, boundary);
+    const equals = await call(callbacks, `function (candidate) {
+      'use strict';
+      return [1, 3, 4, 5].map(id => typeof this[id] === 'function' ? this[id] === candidate : null);
+    }`, [{ objectId: value.objectId }]);
+    if (!Array.isArray(equals) || equals.length !== 4) throw new Error('identity comparison unavailable');
+    const details = (await properties(value.objectId)).internalProperties;
+    const location = field(details, '[[FunctionLocation]]')?.value;
+    const record = {
+      type: 'function', source: closureDigest(source).slice(0, 32),
+      sourcePrefix: prefix, sourceTruncated: prefix.length !== source.length,
+      sameCallback: { 1: equals[0], 3: equals[1], 4: equals[2], 5: equals[3] },
+      script: { status: 'location-unavailable' },
+    };
+    if (location?.scriptId) {
+      try {
+        if (!debuggerEnabled) {
+          await session.send('Debugger.enable');
+          debuggerEnabled = true;
+          await session.send('Debugger.setSkipAllPauses', { skip: true });
+        }
+        if (!scripts.has(location.scriptId)) {
+          const { scriptSource } = await session.send('Debugger.getScriptSource', { scriptId: location.scriptId });
+          if (typeof scriptSource !== 'string') throw new Error('script source unavailable');
+          scripts.set(location.scriptId, closureDigest(scriptSource));
+        }
+        record.script = { sha256: scripts.get(location.scriptId), line: location.lineNumber, column: location.columnNumber };
+      } catch (_) {
+        record.script = { status: 'source-unavailable' };
+      }
+    }
+    return { record, source, details };
+  };
+  const unchanged = async (first, current) => {
+    if (!current || first.type !== current.type || first.subtype !== current.subtype) return false;
+    if (!!first.objectId !== !!current.objectId) return false;
+    if (first.objectId) {
+      return await call(first.objectId, 'function (other) { "use strict"; return this === other; }',
+        [{ objectId: current.objectId }]) === true;
+    }
+    return Object.is(first.value, current.value) && first.unserializableValue === current.unserializableValue;
+  };
+
+  const first = await summarize(binding);
+  const evidence = { status: 'captured', binding: first.record };
+  if (first.record.type === 'function') {
+    // 只追一层。限 V8 bound target 或无局部声明、单个简单调用的转发器。
+    // 若语法超出可辨范围，记录未识别，避免把猜测的词法名当成真实调用目标。
+    const target = field(first.details, '[[TargetFunction]]');
+    const signature = /^(?:(?:function\s*([\w$]*)\s*)?\(\s*([\w$]*)\s*\)|([\w$]+)\s*(?==>))\s*(=>)?\s*/.exec(first.source);
+    let callee;
+    if (signature && (signature[1] !== undefined || signature[4])) {
+      const body = first.source.slice(signature[0].length);
+      const block = /^\{\s*(?:return\s+)?([\s\S]*?)\s*;?\s*\}$/.exec(body);
+      const expression = block?.[1] ?? (signature[4] ? body : '');
+      const simple = /^(?:null\s*==\s*([\w$]+)\s*\|\|\s*)?([A-Za-z_$][\w$]*)\((?:[\w$ ,]*|[\w$]+,\s*[\w$]+\([\w$ ,]*\))\)$/.exec(expression);
+      if (simple && (!simple[1] || simple[1] === simple[2]) &&
+          !signature.slice(1, 4).includes(simple[2])) callee = simple[2];
+    }
+    const inner = target || (callee && await lexical(first.details, callee));
+    if (inner) {
+      const end = await summarize(inner);
+      const latest = target ?
+        field((await properties(binding.objectId)).internalProperties, '[[TargetFunction]]') :
+        await lexical((await properties(binding.objectId)).internalProperties, callee);
+      if (!await unchanged(inner, latest)) return { status: 'unavailable', reason: 'binding-changed' };
+      evidence.inner = { via: target ? 'bound-target' : 'lexical-callee', ...end.record };
+    } else {
+      evidence.inner = { status: callee ? 'callee-unreadable' : 'forwarding-target-unidentified' };
+    }
+  }
+  const latest = await lexical((await properties(wrapper.objectId)).internalProperties, 'I');
+  if (!await unchanged(binding, latest)) return { status: 'unavailable', reason: 'binding-changed' };
+  return evidence;
+}
+
+async function refreshUnknownDialogBinding(target, popup) {
+  if (popup.unknownDialogBinding?.status !== 'captured') return popup;
+  const native = popup.unknownDialogBinding.dom.nativeClick;
+  let session;
+  let timer;
+  const group = 'qianchuan-unknown-dialog';
+  try {
+    const context = target.context?.();
+    if (typeof context?.newCDPSession !== 'function') {
+      native.reason = 'cdp-session-interface-unavailable';
+      return popup;
+    }
+    const before = target.url();
+    session = await context.newCDPSession(target);
+    const probe = async () => {
+      // 无 tag 的探测不会标记按钮。CDP 对象持有同一次同步快照的真实引用。
+      const response = await session.send('Runtime.evaluate', {
+        expression: `(async () => {
+          const api = typeof getEventListeners === 'function' ? getEventListeners : undefined;
+          const nativeAPI = api && Function.prototype.toString.call(api) === 'function getEventListeners() { [native code] }';
+          const read = (${readQianchuanAccountViewInPage.toString()});
+          const listeners = nativeAPI ? api : undefined;
+          let retained;
+          const view = await read({}, listeners, snapshot => { retained = snapshot; });
+          return {
+            onClick: retained?.onClick, callbacks: retained?.callbacks,
+            async finish() {
+              if (!retained) return { popup: view.popup };
+              let latest;
+              const next = await read({}, listeners, snapshot => { latest = snapshot; });
+              if (view.href !== next.href || !latest || retained.shape !== latest.shape ||
+                  retained.refs.length !== latest.refs.length ||
+                  !retained.refs.every((ref, i) => ref === latest.refs[i])) return { changed: true };
+              return { popup: view.popup, propagation: retained.propagation };
+            },
+          };
+        })()`,
+        includeCommandLineAPI: true, awaitPromise: true, objectGroup: group, silent: true, timeout: 750,
+      });
+      if (response.exceptionDetails || !response.result?.objectId) throw new Error('CDP snapshot unavailable');
+      const objectId = response.result.objectId;
+      let closure;
+      const expected = popup.unknownDialogBinding;
+      const wasWrapper = expected.react.rootCurrent === true && expected.react.hostPropsMatch === true &&
+        expected.dom.buttonToRoot[0].react?.onClick === 1 &&
+        expected.callbacks[1]?.source === '5f236bfaccb3140d21c0b2f502bfcf41';
+      if (wasWrapper) {
+        try {
+          closure = await inspectUnknownDialogClosure(session, objectId, group);
+        } catch (_) {
+          closure = { status: 'unavailable', reason: 'cdp-closure-read-failed' };
+        }
+      }
+      const finished = await session.send('Runtime.callFunctionOn', {
+        objectId, functionDeclaration: 'function () { return this.finish(); }',
+        awaitPromise: true, returnByValue: true, objectGroup: group, silent: true,
+      });
+      if (finished.exceptionDetails) throw new Error('CDP validation unavailable');
+      const observed = finished.result?.value;
+      if (wasWrapper && !observed?.propagation) return { changed: true };
+      return { ...observed, closure };
+    };
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('CDP capture timeout')), 3000);
+    });
+    const { popup: observed, propagation, closure, changed } = await Promise.race([probe(), deadline]);
+    const binding = observed?.unknownDialogBinding;
+    const observedNative = binding?.dom?.nativeClick;
+    if (!changed && target.url() === before && observed?.reason === 'close-not-unique' &&
+        binding?.status === 'captured' && observedNative) {
+      if (propagation && closure) {
+        binding.closureI = closure;
+        binding.clickPropagation = propagation;
+        // 优先保留 I 和 v2 回调映射。审计预算不足时标记传播记录为部分采样。
+        const size = () => Buffer.byteLength(JSON.stringify(JSON.stringify(binding)));
+        while (size() > 13824 && propagation.native.entries.length) {
+          propagation.native.entries.pop();
+          propagation.native.limited = true;
+        }
+        while (size() > 13824 && propagation.fiber.length) {
+          propagation.fiber.pop();
+          propagation.fiberLimited = true;
+        }
+        if (size() > 13824) binding.clickPropagation = { status: 'audit-budget' };
+      }
+      if (observedNative.reason === 'page-evaluate-has-no-listener-api') {
+        observedNative.reason = 'cdp-listener-api-unavailable';
+      }
+      return observed;
+    }
+    native.reason = 'cdp-snapshot-unavailable-or-changed';
+    popup.unknownDialogBinding.closureI = { status: 'unavailable', reason: 'snapshot-changed' };
+  } catch (_) {
+    native.reason = 'cdp-session-or-evaluate-failed';
+    popup.unknownDialogBinding.closureI = { status: 'unavailable', reason: 'cdp-snapshot-read-failed' };
+  } finally {
+    clearTimeout(timer);
+    if (session) {
+      // Detach releases all remote references and this session's Debugger state.
+      try { await session.detach(); } catch (_) { /* 页面可能已关闭 */ }
+    }
+  }
+  return popup;
+}
+
+async function readBlockedCost(target, identityPage, context, shopCfg, before, opts, diag) {
+  let changed = false;
+  const invalidate = () => { changed = true; };
+  const original = identityPage.url();
+  try {
+    target.on('framenavigated', invalidate);
+    identityPage.on('framenavigated', invalidate);
+    let previous;
+    let waits = 0;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let snapshot;
+      for (;;) {
+        diag.stage = 'navigation';
+        if (changed || target.url() !== before || identityPage.url() !== original) return null;
+        diag.stage = 'snapshot';
+        diag.round = attempt + 1;
+        diag.waits = waits;
+        diag.sample = { exit: 'evaluate-unavailable' };
+        snapshot = await target.evaluate(readQianchuanAccountViewInPage, { passiveCost: true });
+        diag.sample = snapshot?.sample || { exit: 'unavailable' };
+        if (snapshot?.href !== before || changed || target.url() !== before) {
+          diag.guard = snapshot?.href !== before ? 'href' : changed ? 'event' : 'target-url';
+          return null;
+        }
+        if (attempt !== 0 || !snapshot.waitForAccountCard) break;
+        diag.stage = 'missing-account-card';
+        if (waits >= 6) return null;
+        waits += 1;
+        await target.waitForTimeout(500);
+      }
+      const cost = snapshot?.cost;
+      if (!cost) return null;
+      diag.stage = 'account-url';
+      const query = new URL(before).searchParams.getAll('aavid');
+      if (query.length && (query.length !== 1 || query[0] !== cost.accountId)) return null;
+      diag.stage = 'identity-or-login';
+      const observed = await target.evaluate(probeQianchuanHeaderIdentityInPage);
+      const identity = await discoverUnknownShopAccountId({ context, identityPage, target, shopCfg, url: before, observed });
+      const evidence = await collectLoginExpiryEvidence(target);
+      if (evidence.loginUrl || evidence.loginControlVisible || evidence.loginFormVisible || evidence.loginDialogVisible ||
+          !identity.ok || identity.accountId !== cost.accountId || identity.shopName !== shopCfg.id || changed ||
+          target.isClosed() || identityPage.isClosed() || identityPage.url() !== original || target.url() !== before) return null;
+      diag.stage = 'drift';
+      if (previous && JSON.stringify(previous) !== JSON.stringify(cost)) return null;
+      previous = cost;
+      if (!attempt) await target.waitForTimeout(250);
+    }
+    const now = (opts.nowFn || Date.now)();
+    diag.stage = 'period-or-stamp';
+    const scope = verifyStatPeriod(previous.period, now);
+    const stamp = /^更新于[：:]\s*(\d{2}-\d{2})\s+([01]\d:[0-5]\d|2[0-3]:[0-5]\d)$/.exec(previous.updatedAtRaw);
+    if (!scope.ok || !stamp || stamp[1] !== scope.businessDate.slice(5)) return null;
+    diag.stage = 'freshness';
+    const age = now - shanghaiMs(scope.businessDate, stamp[2]);
+    const limit = Math.min(30, opts.snapshotMaxAgeMinutes ?? 30);
+    if (!(age >= 0 && age <= limit * 60000)) return null;
+    diag.stage = 'amount';
+    const parsed = extractConsumeCentsFromCardText(previous.cardText);
+    const amounts = previous.breakdown.map(entry => parseMoneyCents(entry.raw));
+    if (!parsed.ok || amounts.length !== 5 || amounts.some(value => !value.ok || !Number.isSafeInteger(value.cents) || value.cents < 0) ||
+        parsed.cents !== amounts[0].cents || parsed.cents !== amounts.slice(1).reduce((sum, value) => sum + value.cents, 0)) return null;
+    return { ...previous, parsed, scope, ok: true };
+  } finally {
+    diag.navigated = changed;
+    target.off('framenavigated', invalidate);
+    identityPage.off('framenavigated', invalidate);
+  }
+}
+
+// 形态只决定是否值得等，不授予点击权限。等待中不调用任何关闭器。
+function isMinjiePendingDialog(view) {
+  const p = view?.popup;
+  const z = p?.zeroCloseStructure;
+  return view.shopView === false && view.switchPresent === false &&
+    p?.present === true && p.safe === false && p.reason === 'close-not-unique' &&
+    p.closeCounts?.total === 0 && z?.dialogs === 1 && z.knownRoots === 0 &&
+    z.knownMasks === 0 && z.content === 0 && z.closeLabelButtons === 1 &&
+    z.closeMarkerNonButtons === 2 && z.closeIcons === 0 && z.marketingButtons === 0;
+}
+
+async function waitForMinjieDialogExit(target, shopCfg, before, deadline, nowFn, sleep) {
+  let changed = false;
+  const invalidate = () => { changed = true; };
+  const ids = new URL(before).searchParams.getAll('aavid');
+  let account = null;
+  let clear = false;
+  const valid = () => !changed && target.url() === before && nowFn() < deadline;
+  target.on('framenavigated', invalidate);
+  try {
+    for (let n = 0; n <= 6 && valid(); n++) {
+      if (n) {
+        if (nowFn() + 500 >= deadline) break;
+        await sleep(500);
+        if (!valid()) break;
+      }
+      const header = await target.evaluate(probeQianchuanHeaderIdentityInPage);
+      if (!valid() || header?.unique !== true || header.loginVisible !== false ||
+          !/^\d{8,20}$/.test(header.accountId) ||
+          (ids.length && (ids.length !== 1 || ids[0] !== header.accountId)) ||
+          (shopCfg.accountId && String(shopCfg.accountId) !== header.accountId) ||
+          (account && account !== header.accountId)) break;
+      account = header.accountId;
+      const login = await collectLoginExpiryEvidence(target);
+      if (!valid() || login.loginUrl || login.loginControlVisible || login.loginFormVisible || login.loginDialogVisible) break;
+      if (!n) continue;
+      const frame = await target.evaluate(readQianchuanAccountViewInPage, {});
+      if (!valid() || frame?.href !== before) break;
+      if (!clear && isMinjiePendingDialog(frame)) continue;
+      if (frame.popup?.present !== false || frame.popup.reason !== 'none' ||
+          frame.popup.clicked !== false || frame.shopView !== false ||
+          frame.switchPresent !== false || frame.accountContent !== true) break;
+      if (clear) return frame;
+      clear = true;
+    }
+    return null;
+  } finally {
+    target.off('framenavigated', invalidate);
+  }
 }
 
 async function ensureQianchuanAccountView(target, shopCfg, opts = {}) {
@@ -876,6 +1809,19 @@ async function ensureQianchuanAccountView(target, shopCfg, opts = {}) {
   // SWITCH-CLICK-RETRY-20261103：独立的有界重试计数（只对非遮挡类瞬时错误）。
   let switchClickRetries = 0;
   let reason = '千川视图内容未就绪或结构未识别：未取得账户数据';
+  const closeCountDetail = popup => {
+    const counts = popup.closeCounts;
+    if (popup.reason !== 'close-not-unique' || !counts) return '';
+    const detail = `，关闭按钮总数=${counts.total}、可见=${counts.visible}、display:none 隐藏=${counts.displayNone}`;
+    const structure = popup.zeroCloseStructure ? `，零候选 DOM=${JSON.stringify(popup.zeroCloseStructure)}` : '';
+    const fingerprint = popup.unknownDialogFingerprint
+      ? `，未知对话框指纹=${JSON.stringify(popup.unknownDialogFingerprint)}`
+      : '';
+    const binding = popup.unknownDialogBinding
+      ? `，未知对话框绑定证据=${JSON.stringify(popup.unknownDialogBinding)}`
+      : '';
+    return detail + structure + fingerprint + binding;
+  };
   const fail = async message => {
     const evidence = await collectLoginExpiryEvidence(target);
     if (evidence.loginUrl || evidence.loginControlVisible || evidence.loginFormVisible || evidence.loginDialogVisible) {
@@ -898,6 +1844,11 @@ async function ensureQianchuanAccountView(target, shopCfg, opts = {}) {
     }
     if (!view || view.href !== before || target.url() !== before) {
       return fail('千川视图探测期间发生导航：拒绝混用不同页面数据');
+    }
+    if (attempt === 0 && opts.waitForMinjieDialogExit === true && !opts[passiveCostOnly] &&
+        shopCfg?.id === '敏姐女装定制' && expectedName === shopCfg.id && isMinjiePendingDialog(view)) {
+      const fresh = await waitForMinjieDialogExit(target, shopCfg, before, deadline, nowFn, sleep).catch(() => null);
+      if (fresh) view = fresh;
     }
     const shopView = view.shopView || view.switchPresent;
     const evidence = await collectLoginExpiryEvidence(target);
@@ -934,7 +1885,25 @@ async function ensureQianchuanAccountView(target, shopCfg, opts = {}) {
       }
       // 只接受本次尝试生成的标记（页面不得自造标记，避免选择器注入/旧标记残留）。
       if (popup.safe !== true || popup.closeTag !== closeTag) {
-        return fail(`千川营销弹窗未通过安全判定（${String(popup.reason || 'unknown')}）：停止后续点击，未点击业务按钮`);
+        let detail = '';
+        if (popup.reason === 'close-not-unique' && popup.closeCounts?.total === 0 && shopCfg?.id === '敏姐女装定制') {
+          const diag = { stage: 'not-entered' };
+          if (attempt === 0 && opts[passiveCostOnly] && !shopView && expectedName === shopCfg.id && !shopCfg.accountId) {
+            diag.stage = 'start';
+            const passive = await opts[passiveCostOnly](before, diag).catch(() => {
+              diag.stage += '-exception';
+              return null;
+            });
+            if (passive) return { passive };
+          }
+          detail = '，费用只读=' + diag.stage;
+          if ('navigated' in diag) {
+            try { detail += '，费用采样=' + JSON.stringify(diag); }
+            catch (_) { detail += '，费用采样=unavailable'; }
+          }
+        }
+        const observed = await refreshUnknownDialogBinding(target, popup);
+        return fail(`千川营销弹窗未通过安全判定（${String(popup.reason || 'unknown')}）${detail}${closeCountDetail(observed)}：停止后续点击，未点击业务按钮`);
       }
       // POPUP-ATOMIC-CLOSE-20261031：关闭不再用「按标记选择器二次定位 + click」——
       // 那一步会重新解析选择器，节点被 React 复用/标记被搬走时仍可能落到业务按钮。
@@ -959,7 +1928,8 @@ async function ensureQianchuanAccountView(target, shopCfg, opts = {}) {
         closedThisRound = true;
         reason = '千川营销弹窗已自行消失：本轮未执行视图切换';
       } else {
-        return fail(`千川营销弹窗关闭未执行（${String(closed.popup.reason || 'unknown')}）：未点击业务按钮`);
+        const observed = await refreshUnknownDialogBinding(target, closed.popup);
+        return fail(`千川营销弹窗关闭未执行（${String(closed.popup.reason || 'unknown')}）${closeCountDetail(observed)}：未点击业务按钮`);
       }
     }
     // 等账户卡片及切换按钮时，复用乘方的通用浮窗处理。旧弹窗与店铺引导
@@ -1183,7 +2153,7 @@ async function openQianchuanHome(loginCfg, shopCfg, opts = {}) {
         // R51：自动 SSO 中转（/login/common → 首页，实测 ~30s）不得在 5s 处被判伪过期。
         // 空首页不代表登录完成；地址与可见身份均就绪才继续。
         // 上界到达才做登录正证据分类（真过期仍 AuthError；其余按导航事实 DataGuard）。
-        const settled = await waitForDoudianHomepageSettled(pg, opts);
+        const settled = await waitForDoudianHomepageSettled(pg, { ...opts, homeShopId: shopCfg.id, expectedShopNames: shopNamesOf(shopCfg) });
         return { ctx, pg, settled };
       } catch (e) {
         try { await ctx.close(); } catch (_) { /* 关闭失败不掩盖原始错误 */ }
@@ -1272,7 +2242,7 @@ async function openQianchuanHome(loginCfg, shopCfg, opts = {}) {
     let page = sess.pg;
     if (fail) {
       if (fail.kind === 'page-closed') {
-        throw new DataGuardError(`抖店主页面在自动登录收敛期内被关闭（最后地址 ${sess.settled.url ? maskUrlQueries(sess.settled.url) : '未知'}）；按导航事实处理，需人工核实`);
+        throw new DataGuardError(`抖店主页面在自动登录收敛期内被关闭；按导航事实处理，需人工核实`);
       }
       if (fail.kind === 'login') {
         // fix3：全候选不可用且对照店 checkLogin 已排除误判 → auth 结案，并把证据挂到
@@ -1288,14 +2258,14 @@ async function openQianchuanHome(loginCfg, shopCfg, opts = {}) {
         });
         const restoreNote = fail.restore ? suffix.restoreNote : '';
         const tail = suffix.tail;
-        const authErr = new AuthError(`登录失效：抖店页面在 ${sess.settled.attempts} 次有界收敛（上限 ${Math.round(sanitizePositiveMs(opts.settleTimeoutMs, DEFAULT_SETTLE_TIMEOUT_MS) / 1000)}s）后仍命中登录页地址或可见登录控件/表单（当前 ${maskUrlQueries(page.url())}）${tail}${restoreNote}`);
+        const authErr = new AuthError(`登录失效：抖店页面在 ${sess.settled.attempts} 次有界收敛（上限 ${Math.round(sanitizePositiveMs(opts.settleTimeoutMs, DEFAULT_SETTLE_TIMEOUT_MS) / 1000)}s）后仍命中登录页地址或可见登录控件/表单（当前 ${sess.settled.hint}）${tail}${restoreNote}`);
         if (fail.restore && fail.restore.policy === 'fix3-four') {
           // 即使未结案也随错误交付证据包（含四份健康表/判定），供值守审计与人工复核。
           authErr.authClosure = { authClosedOut: fail.restore.authClosedOut === true, evidence: fail.restore.evidence || null };
         }
         throw withLoginEvidence(authErr, fail.evidence);
       }
-      throw withLoginEvidence(new DataGuardError(`抖店主页面在有界自动登录收敛期内未到达首页（${sess.settled.attempts} 次探测，当前 ${maskUrlQueries(sess.settled.url || page.url())}）；未见登录正证据，按导航事实处理，需人工核实`), fail.evidence);
+      throw withLoginEvidence(new DataGuardError(`抖店主页面在有界自动登录收敛期内未到达首页就绪条件（${sess.settled.attempts} 次探测，${sess.settled.hint}）；未见登录正证据，按导航事实处理，需人工核实`), fail.evidence);
     }
     // S8 2026-10-26：千川账户视图阶段补齐同一四层恢复链。此前 ensureQianchuanAccountView
     // 在千川入口抛出的 AuthError 直接外抛，已保存的有效同店候选从未被尝试（已核读源码
@@ -1323,7 +2293,11 @@ async function openQianchuanHome(loginCfg, shopCfg, opts = {}) {
         break;
       }
       try {
-        await ensureQianchuanAccountView(reached.target, shopCfg, opts);
+        const costOnly = opts[passiveCostOnly] && reached.mode === 'entry-click' && page !== reached.target;
+        const result = await ensureQianchuanAccountView(reached.target, shopCfg, {
+          ...opts, [passiveCostOnly]: costOnly && ((before, diag) => readBlockedCost(reached.target, page, context, shopCfg, before, opts, diag)),
+        });
+        if (result.passive) return { browser, target: reached.target, passive: result.passive };
         break;
       } catch (e) {
         if (!(e instanceof AuthError) || round === 1) { qcFailure = e; break; }
@@ -1370,7 +2344,7 @@ async function openQianchuanHome(loginCfg, shopCfg, opts = {}) {
           const reopenFail = await classifySettleFailure(sess);
           qcFailure = reopenFail.kind === 'login'
             ? withLoginEvidence(new AuthError(`恢复重开后抖店登录仍失效（当前 ${maskUrlQueries(sess.pg.url())}）：本次恢复已结束，当前会话仍未通过验证`), reopenFail.evidence)
-            : withLoginEvidence(new DataGuardError(`恢复重开后抖店主页面在有界自动登录收敛期内未到达首页（当前 ${maskUrlQueries(sess.settled.url || sess.pg.url())}）；未见登录正证据，按导航事实处理，需人工核实`), reopenFail.evidence);
+            : withLoginEvidence(new DataGuardError(`恢复重开后抖店主页面在有界自动登录收敛期内未到达首页就绪条件（${sess.settled.attempts} 次探测，${sess.settled.hint}）；未见登录正证据，按导航事实处理，需人工核实`), reopenFail.evidence);
           break;
         }
         context = sess.ctx;
@@ -1568,10 +2542,10 @@ function createQianchuanCostReader(p) {
     source: 'promo-page',
     kind: 'cost',
     async readCostSummary({ shopCfg }) {
-      const { browser, target } = await openSession(loginCfg, shopCfg, p);
+      const { browser, target, passive } = await openSession(loginCfg, shopCfg, { ...p, [passiveCostOnly]: true });
       try {
         // Cookie 文件绑定决定店铺归属；页面账户 ID 仅为可选观测，缺失/不同均不得拒绝费用数据。
-        const acct = await readQianchuanAccountId(target);
+        const acct = passive || await readQianchuanAccountId(target);
         const accountId = acct && acct.accountId ? acct.accountId : null;
 
         // POPUP-CLOSE-20261025：介绍浮窗收口（读取开始前 + 就绪等待每轮 + 截图前）。
@@ -1583,7 +2557,7 @@ function createQianchuanCostReader(p) {
         // 有界被动就绪等待（客户实测：卡片/周期延时导致 04:15、13:41 UTC 即刻漏读）：
         // 固定初等等待后仅在已打开页面上重读 DOM，等**同一轮**周期=当天且账户整体消耗卡可解析；
         // 上界到达即按 DataGuard 失败（零请求、不替换余额、不放宽任何守卫）。
-        const ready = await waitForQianchuanConsumeReady(target, {
+        const ready = passive || await waitForQianchuanConsumeReady(target, {
           timeoutMs: p.readinessTimeoutMs,
           intervalMs: p.readinessIntervalMs,
           nowFn,
@@ -1593,7 +2567,7 @@ function createQianchuanCostReader(p) {
         if (!ready.ok) throw new DataGuardError(ready.reason);
 
         // 截图前再次处理晚到浮窗；未消失时保留实际诊断，不声称已关闭。
-        const finalOverlay = await runOverlayClose();
+        const finalOverlay = passive ? { dismissed: false, state: 'close-not-unique' } : await runOverlayClose();
 
         const { period, scope, cardText, parsed, updatedAtRaw, breakdown } = ready;
         const pageUpdatedAt = normalizeQcUpdatedAt(updatedAtRaw || '', nowFn());
@@ -1610,7 +2584,7 @@ function createQianchuanCostReader(p) {
           shopIdAttribution: '配置归因：千川页不展示店铺ID/店铺名；shopId 取自配置，身份经"抖店首页入口授权进入该千川账户"链路核验',
           accountId,
           accountName: (acct && acct.accountName) || null,
-          accountIdAttribution: accountId
+          accountIdAttribution: passive ? '原抖店同上下文唯一店名与千川唯一头部 ID 双轮核验；未关闭弹窗' : accountId
             ? '页面可选观测：千川头部 ID 元素（class shop-name）/正文 ID 兜底；不参与费用采集聚属'
             : '页面未读到账户ID（可选观测缺失，不阻断费用采集；归属以 shopCfg.cookieFile 为准）',
           businessDate: scope.businessDate,

@@ -43,6 +43,7 @@ const SETTLE_KIND = Object.freeze({
    * **不声明目标达成**（confirmed 恒 false），只结束无限阻塞；须调用方给出可解释 reason。
    */
   UNKNOWN_EXPIRED: 'unknown_expired',
+  ENABLE_TARGET_NOT_ACHIEVED: 'enable_target_not_achieved',
 });
 
 let _seq = 0;
@@ -433,6 +434,65 @@ function createSwitchSerialGate(opts = {}) {
     };
   }
 
+  function settleUnknownTargetNotAchieved(shopId, actionId, p = {}, opts = {}) {
+    const m = requireMatch(shopId, actionId);
+    if (!m.ok) return m;
+    const old = m.slot;
+    if (old.settled) return { ok: false, reason: '动作已结束，不得再做目标未达成结案' };
+    if (!old.unknown) {
+      return { ok: false, reason: '仅 unknown（可能已发出、未确认）动作可做目标未达成结案；in-flight/confirmed 须走正常收口', slot: snapshot(old) };
+    }
+    // 防御性不变式：unknown 槽不得已是 confirmed（markUnknown 会清 confirmed；
+    // 恢复/重启也一律 confirmed:false）。若出现污染数据，宁可保持阻塞也不释放。
+    if (old.confirmed === true) {
+      return { ok: false, reason: 'unknown 槽位出现 confirmed=true 的矛盾状态：拒绝目标未达成结案，保持阻塞', slot: snapshot(old) };
+    }
+    if (old.action !== 'enable') {
+      return { ok: false, reason: `本结案入口仅处理 enable（当前=${String(old.action)}）：保持 unknown 阻塞`, slot: snapshot(old) };
+    }
+    const ev = (p && p.evidence) || {};
+    if (ev.listComplete !== true || ev.identityOk !== true || ev.allRowsOff !== true) {
+      return {
+        ok: false,
+        reason: `目标未达成结案证据不足（listComplete=${ev.listComplete === true}/identityOk=${ev.identityOk === true}/allRowsOff=${ev.allRowsOff === true}）：保持 unknown 阻塞`,
+        slot: snapshot(old),
+      };
+    }
+    const rowCount = Number(ev.rowCount);
+    if (!Number.isSafeInteger(rowCount) || rowCount <= 0) {
+      return { ok: false, reason: `目标未达成结案须本轮完整清单含实际行（rowCount=${String(ev.rowCount)}）：保持 unknown 阻塞`, slot: snapshot(old) };
+    }
+    if (ev.freshState !== 'off') {
+      return { ok: false, reason: `目标未达成结案仅适用于本轮归一态 off（当前=${String(ev.freshState)}）：保持 unknown 阻塞`, slot: snapshot(old) };
+    }
+    const note = String((p && p.note) || '').slice(0, 300) || null;
+    // 终态先落盘：settled=true → persist → 删槽；失败回滚 unknown 阻塞（fail-closed）
+    old.settled = true;
+    if (typeof opts.persist === 'function') {
+      let persist;
+      try {
+        persist = opts.persist();
+        if (persist && typeof persist.then === 'function') persist = null;
+      } catch (e) {
+        persist = { ok: false, reason: e.message };
+      }
+      if (!persist || persist.ok !== true) {
+        old.settled = false;
+        old.unknown = true;
+        old.confirmed = false;
+        old.blockedReason = (persist && persist.reason) || 'target_not_achieved 终态持久化失败，保持阻塞';
+        return {
+          ok: false,
+          persistFailed: true,
+          reason: `persistence_blocked: 目标未达成结案保存失败（${old.blockedReason}），旧动作恢复 unknown 阻塞，零新广告动作`,
+          slot: snapshot(old),
+        };
+      }
+    }
+    slots.delete(shopId);
+    return { ok:true, kind:SETTLE_KIND.ENABLE_TARGET_NOT_ACHIEVED, confirmed:false, note };
+  }
+
   function isBusy(shopId) {
     const cur = slots.get(shopId);
     return !!(cur && !cur.settled);
@@ -454,6 +514,7 @@ function createSwitchSerialGate(opts = {}) {
     markUnknown,
     markSettled,
     resolveUnknownAfterReadback,
+    settleUnknownTargetNotAchieved,
     expireUnknown,
     isBusy,
     hasUnknownBlock,

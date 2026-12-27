@@ -233,8 +233,17 @@ function createDailyRunner(o = {}) {
   const opts = o || {};
   const configFile = opts.configFile || DEFAULT_CONFIG_FILE;
   const dataDir = opts.dataDir || DEFAULT_DATA_DIR;
+  const flightDir = opts.flightDir || (path.resolve(configFile) === DEFAULT_CONFIG_FILE
+    ? path.join(RUNNER_DIR,'..','data') : null);
+  const flight = flightDir ? new (require('../src/engine/enable-flight').EnableFlight)(flightDir,opts.nowMs || Date.now) : null;
   const readFresh = () => {
     const c = readDailyConfig(configFile);
+    // A paused shop can publish. Never race a dispatched enable of uncertain outcome.
+    if (c.ok && flight) {
+      try {
+        c.value.shops = c.value.shops.filter(shop=>!flight.status(String(shop.id ?? shop.name)).pending);
+      } catch (_) { return {ok:false,reasons:['enable-flight-unreadable']}; }
+    }
     if (!opts.retryGuardFile || !c.ok) return c;
     // 巡查间隔内店铺可能已停用、删店、减量或改价。只读核对，不覆盖巡查配置。
     try {
@@ -309,6 +318,15 @@ function createDailyRunner(o = {}) {
     // 绝不含 Cookie 值，也绝不让 runScheduledPlan 落回值守 guard/config。
     return { ready: true, config: { shops: c.value.shops, login: c.value.login } };
   }
+  // Use the guard's existing decision (including spend floor and recovery),
+  // never a second fee-ratio formula inside the publisher.
+  function pauseCheck(id, name) {
+    if (!flight || !id) return undefined;
+    return frozen => require('./single-plan-pause.cjs').checkGuard({
+      id:String(id), name, frozen, flight, currentShopProvider, adapterRoot,
+      today:()=>schedulerModule.shanghaiParts((opts.nowMs || Date.now)()).date,
+    });
+  }
   const liveShops = () => {
     const c = readFresh();
     return c.ok ? c.value.shops.filter((s) => s && s.deleted !== true).map((s) => ({ ...s })) : [];
@@ -330,7 +348,26 @@ function createDailyRunner(o = {}) {
       if (!readers || typeof readers.openChengfangShop !== 'function') {
         throw new Error('daily-plan-openShop-capability-missing');
       }
-      wrappedOpenShop = (a) => readers.openChengfangShop({ ...a, readOnlyStatus: true });
+      wrappedOpenShop = (a) => {
+        const shop = a.shopCfg;
+        const account = String(shop?.accountId || '');
+        const today = () => schedulerModule.shanghaiParts((opts.nowMs || Date.now)()).date;
+        const day = typeof schedulerModule.shanghaiParts === 'function' ? today() : null;
+        // Only resolve the recovery URL after rechecking the live pause fence and identity.
+        const publisherManagementUrl = () => {
+          if (!day || today() !== day || !/^[0-9]{8,20}$/.test(account)) return null;
+          const c = readFresh();
+          if (!c.ok || !c.value.enabled || !c.value.autoConfirm) return null;
+          const matches = c.value.shops.filter(x => x.name === shop.name &&
+            (x.id ?? x.name) === (shop.id ?? shop.name));
+          const current = matches[0];
+          if (matches.length !== 1 || current.deleted || current.enabled === false ||
+              current.cookieFile !== shop.cookieFile ||
+              (current.accountId && String(current.accountId) !== account)) return null;
+          return require('./shop-profile.cjs').managementUrlFor({ accountId: account });
+        };
+        return readers.openChengfangShop({ ...a, readOnlyStatus: true, publisherManagementUrl });
+      };
     }
     return wrappedOpenShop(args);
   };
@@ -514,6 +551,7 @@ function createDailyRunner(o = {}) {
     nowMs: opts.nowMs,
     onLog,
     listShops: liveShops,
+    awaitingPause: id => !!flight && flight.reviews().some(x=>x.shop===id),
     readCatalogRest: (shop, date) => deps.readCatalogRest?.(shop, date, stateRoot || undefined),
     buildBusiness: (shop, ctx) => ({
       shop: shop.name,
@@ -552,17 +590,31 @@ function createDailyRunner(o = {}) {
     },
     runPlan: async (business, planOpts) => {
       if (!freshEnabled()) return { ...FRESH_DISABLED_RUN };
-      const r = await deps.runPlan(business, {
-        ...planOpts,
-        projectRoot: adapterRoot,
-        loadConfig: loadConfigView,
-        policyProvider,
-        currentShopProvider: () => currentShopProvider(business.shop),
-        headless: true,
-        onLog,
-        openShop,
-        ...stateOverride,
-      });
+      const source = flight && currentShopProvider(business.shop);
+      const shopId = source && (source.id ?? source.name);
+      let r;
+      try {
+        r = await deps.runPlan(business, {
+          ...planOpts,
+          checkPublishedPause: pauseCheck(shopId,business.shop),
+          useSuggestedRoi: true,
+          projectRoot: adapterRoot,
+          loadConfig: loadConfigView,
+          policyProvider,
+          currentShopProvider: () => currentShopProvider(business.shop),
+          headless: true,
+          onLog,
+          openShop,
+          ...stateOverride,
+        });
+      } finally {
+        // The guard rereads current data and the full inventory. Never send an
+        // enable request here, and never turn a successful receipt into a retry.
+        if (shopId && !r?.postPublishPause?.confirmed && (!r || ['success','unknown'].includes(r.status))) {
+          try { flight.published(String(shopId)); }
+          catch (error) { onLog('error','post-publish review: '+error.message); }
+        }
+      }
       // R7：记下本 runId 的已验证账号，供同步钩子 applyRunResultToLedger 精确绑定。
       if (r && typeof r === 'object' && typeof r.runId === 'string' && r.runId !== '') {
         runAccountByRunId.set(String(r.runId), String(business.accountId != null ? business.accountId : ''));
@@ -897,10 +949,12 @@ function createDailyRunner(o = {}) {
       if (typeof frozen.planName !== 'string' || frozen.planName.trim() === '') return fail('recovery-readback-frozen-plan-name-missing');
       const rbOrigin = SCHEDULED_RUN_ORIGIN_RE.exec(String(frozen.runId || ''));
       if (!rbOrigin || rbOrigin[1] !== String(businessDate)) return fail('recovery-readback-frozen-run-id-invalid');
-      // 已批准数值口径：ROI=配置 targetRoi（缺省合法默认 15）、预算=独立配置 dailyBudget、
+      // 新计划按已核验清单中的平台建议价恢复。旧清单仍按原始配置合同校验。
       // 商品数=店配置 productsPerPlan（缺省 30）；任一不符即拒绝，绝不拿当前设置顶替。
       const expectedRoi = typeof shop.targetRoi === 'number' && shop.targetRoi > 0 ? shop.targetRoi : 15;
-      if (Number(frozen.roi) !== expectedRoi) return fail('recovery-readback-frozen-roi-mismatch');
+      if (frozen.roiSource === 'platform-24h'
+        ? !(Number.isFinite(frozen.roi) && frozen.roi > 0)
+        : frozen.roiSource != null || Number(frozen.roi) !== expectedRoi) return fail('recovery-readback-frozen-roi-mismatch');
       const expectedBudget = Number(c.value.dailyBudget);
       if (!(Number.isFinite(expectedBudget) && expectedBudget > 0) || Number(frozen.dailyBudget) !== expectedBudget) {
         return fail('recovery-readback-frozen-budget-mismatch');
@@ -1294,6 +1348,7 @@ function createDailyRunner(o = {}) {
           }
           stage = 'readback';
           const result = await deps.recoverPublicationReadback(shopLike, sourceDate, {
+            checkPublishedPause: todayReadback ? pauseCheck(id,shop.name) : undefined,
             projectRoot: adapterRoot, loadConfig: loadConfigView, headless: true, openShop, nowMs, ...stateOverride,
             ...(priorInitialOnly && shop.name === '敏敏高定私服' ? {
               onPriorScan(record) {
@@ -1309,6 +1364,7 @@ function createDailyRunner(o = {}) {
               confirmationId: frozen.confirmationId, manifestHash: frozen.manifestHash,
             },
           });
+          if (result?.postPublishPause?.confirmed===false) flight?.published(id);
           if (result?.ok !== true || result.status !== 'recovered') {
             report({ reason: result?.reason, recoveryStage: result?.recoveryStage });
             continue;

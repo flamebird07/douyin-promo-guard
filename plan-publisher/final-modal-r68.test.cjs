@@ -731,3 +731,17 @@ test('S68 scheduled: auto mode never requires the manual consumption list (succe
     assert.deepEqual(st.confirmationConsumptions || [], [], 'no fabricated human consumption record was written');
   } finally { fs.rmSync(f.dir, { recursive: true, force: true }); }
 });
+
+test('12月26日新互斥提示须全文一致，点击前版本变化和文案变化均拒绝',()=>{
+  const line='若商品和抖音号已在全域投放，若直接新建乘方计划，需要重新冷启动有掉量风险，并且全域计划中对应的部分商品和抖音号将被移除，全部升级后原全域计划将会被删除\n强烈建议前往全域通过【一键升级】工具迁移乘方，原计划无缝升级，无需重新冷启。';
+  const m=auroraFinalModal({bodyLine2:line});
+  const page=makePage([m.wrap]);
+  const current=snapshotOf([m.wrap]);
+  assert.equal(pw.matchFinalExclusionDialog(current.text).known,true);
+  assert.equal(pw.matchFinalExclusionDialog(current.text.replace('移除','保留')).known,false);
+  assert.equal(pw.matchFinalExclusionDialog(current.text+'增加预算').known,false);
+  assert.throws(()=>page.runWith(rp.clickFinalConfirmInPage,pw.FINAL_EXCLUSION_TEXT),/drift/);
+  assert.equal(m.confirmChildren[0].__clicked,0);
+  assert.equal(page.runWith(rp.clickFinalConfirmInPage,current.text).clicked,true);
+  assert.equal(m.confirmChildren[0].__clicked,1);
+});

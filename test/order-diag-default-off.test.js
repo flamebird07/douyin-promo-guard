@@ -79,7 +79,7 @@ function makeStuckStub() {
     title: async () => '首页',
     screenshot: async ({ path: file }) => { calls.screenshots.push(file); fs.writeFileSync(file, 'fake-png'); },
     evaluate: async (fn, arg) => {
-      if (arg === undefined && fn && fn.name === 'probeDoudianHomepageReadyInPage') return true;
+      if (fn?.name === 'probeDoudianHomepageReadyInPage') return true;
       if (arg && typeof arg === 'object' && typeof arg.uuid === 'string') {
         if ('deep' in arg) { calls.factProbes += 1; return { errors: [], indexNodeCount: 0, indexNodes: [] }; }
         calls.probes += 1;

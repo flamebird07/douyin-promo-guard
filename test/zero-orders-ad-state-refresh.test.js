@@ -5,9 +5,9 @@
  *
  * 旧版测试把 0 单当成 zero_orders 阻断，验证「阻断轮询也不得跳过只读观测」。
  * 修正后 0 单与正单走同一公式，本文件改为验证正常零单数据流：
- * 1. <=50 元（含 0 单）：spend_protected 零动作，仍做一次真实只读状态观测；
- * 2. on/off/mixed 如实落账，绝不因 0 单触发开启/暂停；
- * 3. >50 元且严格超标：决策 should_pause；动作派发被测试编排器拦截（mocked controller only，零真实动作）；
+ * 1. 不足 20 元（含 0 单）：spend_protected 零动作，仍做一次真实只读状态观测；
+ * 2. on/off/mixed 如实落账，保护区内不触发开启/暂停；
+ * 3. 达到 20 元且严格超标：决策 should_pause；动作派发被测试编排器拦截（mocked controller only，零真实动作）；
  * 4. 真实读取失败仍 blocked + 完整原因；unknown 仍 unknown_blocked；
  * 5. 其他数据阻断（身份等）不新增状态读；配置/落盘路径不变。
  *
@@ -43,7 +43,7 @@ function normalZeroData(nowMs, { costCents = 1200, businessDate = '2026-10-26' }
 /**
  * 构造真实 Monitor（不 start()）。coordinator 返回正常 0 单数据；readAdState 按序返回；
  * switchOrchestrator 使用真实 decideAdSwitchAction 判定，但 runSwitchAction 被拦截，
- * 证明「>50 元可暂停」只到决策层，绝不真正派发（mocked controller only）。
+ * 证明「达到 20 元可暂停」只到决策层，绝不真正派发（mocked controller only）。
  */
 function setup(t, { costCents = 1200, readResults, coordOverride = null } = {}) {
   const cookieDir = makeTempDir('pg-zo-cookies-');
@@ -147,7 +147,7 @@ const OFF_READ = { state: 'off', rows: [{ id: 'p1', switchChecked: false }], ide
 const MIXED_READ = { state: 'mixed', rows: [{ id: 'p1', switchChecked: true }, { id: 'p2', switchChecked: false }], identity: { ok: true }, balance: null };
 const FAILED_READ = { state: 'unknown', error: { status: 'blocked', reason: '回读失败：模拟清单不完整', blocked: 'inventory' } };
 
-test('0 单 + 12.00 元（≤50 元）：正常判定 spend_protected，仍做一次只读观测，零动作', async (t) => {
+test('0 单 + 12.00 元（不足 20 元）：正常判定 spend_protected，仍做一次只读观测，零动作', async (t) => {
   const { monitor, clock, rt, counts, poll } = setup(t, { costCents: 1200, readResults: [ON_READ] });
   const res = await poll();
 
@@ -182,12 +182,12 @@ test('0 单读到 off：如实记 off，绝不因 0 单触发开启', async (t) 
   assert.strictEqual(rt.lastData.blockedReason, undefined);
 });
 
-test('0 单读到 mixed：如实 pending（非完成态），保护区内零动作', async (t) => {
+test('0 单读到 mixed：保持混合状态，保护区内零动作', async (t) => {
   const { rt, counts, poll } = setup(t, { costCents: 1200, readResults: [MIXED_READ] });
   const res = await poll();
 
-  assert.strictEqual(res.status, 'pending');
-  assert.strictEqual(res.pending, true);
+  assert.strictEqual(res.status, 'ok');
+  assert.strictEqual(res.mixedReconcile.state, 'no_repair_scheduled');
   assert.strictEqual(res.decision, DECISION.SPEND_PROTECTED);
   assert.strictEqual(res.currentAdState, 'mixed');
   assert.strictEqual(res.zeroClick, true);
@@ -196,8 +196,8 @@ test('0 单读到 mixed：如实 pending（非完成态），保护区内零动�
   assert.strictEqual(rt.lastData.blockedReason, undefined, 'mixed 不是数据错误，不得写成 blockedReason');
 });
 
-test('0 单读取失败：unknown + 完整原因可见，不推 lastDataAt、不用旧 on 保绿', async (t) => {
-  const { rt, oldAt, counts, poll } = setup(t, { costCents: 1200, readResults: [FAILED_READ] });
+test('0 单读取失败：unknown + 完整原因可见，保留已读费用和订单、不用旧 on 保绿', async (t) => {
+  const { rt, clock, counts, poll } = setup(t, { costCents: 1200, readResults: [FAILED_READ] });
   const res = await poll();
 
   assert.strictEqual(res.status, 'blocked');
@@ -206,7 +206,7 @@ test('0 单读取失败：unknown + 完整原因可见，不推 lastDataAt、不
   assert.strictEqual(rt.lastAdState, 'unknown', '失败不得保留旧 on');
   assert.ok(rt.lastReadError, '写入结构化读取失败');
   assert.match(String(rt.lastReadError.reason), /模拟清单不完整/);
-  assert.strictEqual(rt.lastDataAt, oldAt, '失败不得推进 lastDataAt');
+  assert.strictEqual(rt.lastDataAt, new Date(clock.now()).toISOString(), '概览读取成功，广告状态独立核验');
   assert.strictEqual(counts.eval(), 0, '状态回读失败在决策之前返回，不进入 evaluatePeriodic');
   assert.strictEqual(counts.run(), 0);
 });
@@ -222,8 +222,8 @@ test('readAdState 抛错走真实失败路径，不得吞成成功', async (t) =
   assert.strictEqual(counts.run(), 0);
 });
 
-test('0 单 + 50.01 元 + on：决策 should_pause；仅测试编排器记录意图，零真实动作', async (t) => {
-  const { monitor, controller, counts, poll } = setup(t, { costCents: 5001, readResults: [ON_READ] });
+test('0 单 + 20.00 元 + on：决策 should_pause；仅测试编排器记录意图，零真实动作', async (t) => {
+  const { monitor, controller, counts, poll } = setup(t, { costCents: 2000, readResults: [ON_READ] });
   const res = await poll();
 
   assert.strictEqual(res.decision, DECISION.SHOULD_PAUSE);
@@ -237,8 +237,8 @@ test('0 单 + 50.01 元 + on：决策 should_pause；仅测试编排器记录意
   assert.strictEqual(monitor.actions.length, 0, '无执行批次');
 });
 
-test('0 单 + 50.01 元 + unknown：unknown_blocked，零点击零动作', async (t) => {
-  const { counts, poll } = setup(t, { costCents: 5001, readResults: [{ state: 'unknown', rows: [], identity: { ok: true } }] });
+test('0 单 + 20.00 元 + unknown：unknown_blocked，零点击零动作', async (t) => {
+  const { counts, poll } = setup(t, { costCents: 2000, readResults: [{ state: 'unknown', rows: [], identity: { ok: true } }] });
   const res = await poll();
 
   assert.strictEqual(res.decision, DECISION.UNKNOWN_BLOCKED);

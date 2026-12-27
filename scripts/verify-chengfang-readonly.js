@@ -13,7 +13,7 @@
 const fs = require('fs');
 const path = require('path');
 const { loadConfig } = require('../src/config');
-const { openChengfangShop, collectChengfangRowsInPage, collectChengfangPaginationInPage, readChengfangAccountInPage, readChengfangBatchBarInPage, clickChengfangSubTab, openChengfangPageSizeSelectInPage } = require('../src/adapters/chengfang-reader');
+const { openChengfangShop, collectChengfangRowsInPage, collectChengfangPaginationInPage, readChengfangAccountInPage, readChengfangBatchBarInPage, clickChengfangSubTab, createChengfangController } = require('../src/adapters/chengfang-reader');
 
 const PROJECT_ROOT = path.join(__dirname, '..');
 const EVIDENCE_DIR = path.join(PROJECT_ROOT, 'evidence');
@@ -84,19 +84,21 @@ async function main() {
     const zixuan10 = await snap('view-商品自选');
 
     // 切换 100条/页（允许的只读 UI 操作）
-    const opened = await target.evaluate(openChengfangPageSizeSelectInPage).catch((e) => ({ error: String(e) }));
-    push('open-page-size', { opened });
-    await target.waitForTimeout(1200);
-    const picked = await target.evaluate((s) => {
-      const opts = [...document.querySelectorAll('.ovui-option')];
-      const t = opts.find((o) => (o.textContent || '').replace(/\s+/g, '').includes(s));
-      if (!t) return { picked: false, available: opts.map((o) => (o.textContent || '').trim()).slice(0, 10) };
-      t.click();
-      return { picked: true };
-    }, '100条/页').catch((e) => ({ error: String(e) }));
-    push('pick-100-per-page', { picked });
-    await target.waitForTimeout(8000);
+    const controller = createChengfangController({});
+    const pagination = await controller.preparePlanList({ page: target, tab: '商品自选' });
+    push('pick-100-per-page', { pageSize: pagination.pageSize });
     const zixuan100 = await snap('view-商品自选-100条/页');
+
+    let pageCount = 1;
+    let planCount = zixuan100.rows.length;
+    let current = pagination;
+    while (current.hasNext) {
+      if (pageCount >= 20 || !(await controller.clickNextPage({ page: target })).clicked) throw Error('分页未完成');
+      current = await target.evaluate(collectChengfangPaginationInPage);
+      pageCount++;
+      planCount += (await snap('view-商品自选-' + pageCount)).rows.length;
+    }
+    if (planCount !== pagination.total) throw Error('计划总数不符');
 
     // 回全店托管确认未受影响
     const backClick = await target.evaluate(clickChengfangSubTab('全店托管')).catch((e) => ({ error: String(e) }));
@@ -117,6 +119,7 @@ async function main() {
       tuoguanRows: tuoguan.rows.length,
       tuoguanSwitchOpen: tuoguan.rows.filter((r) => r.switchChecked === true).map((r) => r.idMasked),
       zixuanTotal: (zixuan100.pagination.totalText || '').match(/\d+/)?.[0] || null,
+      pageCount, planCount,
       zixuanRowsOn100: zixuan100.rows.length,
       zixuanSwitchOpenCount: zixuan100.rows.filter((r) => r.switchChecked === true).length,
       batchBarPausePresent: zixuan100.batchBar.buttons.some((b) => b.text === '暂停'),

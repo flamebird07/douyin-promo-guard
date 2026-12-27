@@ -34,6 +34,8 @@ class WholeShopCloseCoordinator {
    */
   constructor(p) {
     this.reader = p.reader;
+    this.onPair = p.onPair;
+    this.onCost = p.onCost;
     this.controller = p.controller;
     this.config = p.config;
     this.now = p.now || Date.now;
@@ -64,9 +66,12 @@ class WholeShopCloseCoordinator {
    */
   async readAndEvaluate(shopCfg) {
     const cost = await this._readVerifiedSummary('cost', shopCfg);
-    let orders = await this._readVerifiedSummary('orders', shopCfg);
+    // 费用通过校验后即可单独展示。只允许成对数据进入费比计算。
+    try { this.onCost?.(cost); } catch (_) { /* display only */ }
+    let orders;
+    try { orders = await this._readVerifiedSummary('orders', shopCfg); }
+    finally { try { this.onCost?.(null); } catch (_) { /* display only */ } }
     guard.checkSameShopAndDate(cost, orders);
-
     // 客户 2026-10-27 修正：0 单有消耗也正常，零订单与正单同一公式判定；
     // 不再对零单做专用重读/阻断（rechecked 恒为 0，仅为旧调用方字段兼容保留）。
     const rechecked = 0;
@@ -84,6 +89,9 @@ class WholeShopCloseCoordinator {
       orders: orders.valueCount,
       thresholdCents,
     });
+    // 同店同日复核通过后即可展示，不影响后续判定。
+    try { this.onPair?.({ cost: { ...cost }, orders: { ...orders }, evaluation: { ...evaluation } }); } catch (_) { /* display only */ }
+
     return { ok: true, cost, orders, evaluation, rechecked };
   }
 
@@ -196,7 +204,7 @@ class WholeShopCloseCoordinator {
     }
     if (!fresh.evaluation.pauseEligible) {
       const reason = fresh.evaluation.spendProtected === true
-        ? `操作前重新核实：当天消耗 ${fresh.cost.valueCents} 分 ≤ 5000 分（50 元），按 50 元保护取消暂停（旧决策作废，零暂停）。${fresh.evaluation.reason}`
+        ? `操作前重新核实：当天消耗 ${fresh.cost.valueCents} 分 低于 ${fresh.evaluation.spendFloorCents / 100} 元，取消暂停（旧决策作废，零暂停）。${fresh.evaluation.reason}`
         : `操作前重新核实：已不超标，取消关闭。${fresh.evaluation.reason}`;
       this.audit({ ...base, step: 'pre-batch-revalidate', ok: true, cancelled: true, reason });
       counts.cancelled = 1;

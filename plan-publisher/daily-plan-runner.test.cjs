@@ -98,7 +98,7 @@ function makeSpyDeps(daySuccessMap, opts = {}) {
       calls.runPlan.push({
         shop: business.shop, accountId: business.accountId, roi: business.roi, productsPerPlan: business.productsPerPlan,
         dailyBudget: planOpts.dailyBudget, plansPerShopPerDay: planOpts.plansPerShopPerDay,
-        autoConfirm: planOpts.autoConfirm,
+        autoConfirm: planOpts.autoConfirm, useSuggestedRoi:planOpts.useSuggestedRoi,
         hasOpenShop: typeof planOpts.openShop === 'function',
         hasLoadConfig: typeof planOpts.loadConfig === 'function',
         openShopIsRunnerOpenShop: planOpts.openShop === opts.runnerOpenShop,
@@ -138,6 +138,7 @@ function makeRunner(env, spy, clock, over = {}) {
     deps: spy.deps,
     nowMs: () => clock.ms,
     onLog: () => {},
+    ...(over.flightDir ? {flightDir:over.flightDir} : {}),
     ...(over.readers ? { readers: over.readers } : {}),
   });
   return runner;
@@ -587,10 +588,10 @@ function rbHistPair(date, planNo, mh, account) {
 
 // 构建形状 2b 全套 fixture：账本 unknown 条目（可注入 reason）+ day-state（published-success
 // 只读回读升格）+ attempts（目标 CID + 可按表注入历史/异常记录）+ 独立发布面 + 稳定源哈希 deps。
-function makeRecoveryEnv(entryReason, attemptsExtra) {
+function makeRecoveryEnv(entryReason, attemptsExtra, pricing = {}) {
   const env = makeEnv();
   env.writeCfg();
-  const frozen = rbFrozen();
+  const frozen = rbFrozen(pricing);
   const mh = wf.manifestHash(frozen);
   frozen.manifestHash = mh;
   writeJson(path.join(env.dataDir, 'ledger.json'), {
@@ -993,6 +994,7 @@ test('全局选品数在巡查重建店铺后传入每次自动派发，保留 R
   assert.strictEqual(spy.calls.runPlan.length, SHOPS.length);
   for (const c of spy.calls.runPlan) {
     assert.strictEqual(c.productsPerPlan, 10);
+    assert.equal(c.useSuggestedRoi,true);
     assert.strictEqual(c.roi, c.shop === '敏敏高定私服' ? 13 : 15);
     assert.strictEqual(c.dailyBudget, 300);
   }
@@ -1081,4 +1083,108 @@ test('跨日回读保留原隔离记录，仅允许同店且商品完全不交�
     assert.deepEqual(readJson(fx.spy.deps.resolvePublisherPaths().paths.attemptsFile).consumed.archived,archived);
     assert.equal(fx.spy.calls.runPlan.length,0);
   }
+});
+
+test('建议出价回读按原清单核验，不用跑动目标替换原价', async()=>{
+  for(const [pricing,ok] of [[{roi:4.43,roiSource:'platform-24h'},true],[{roi:4.43},false],[{roi:0,roiSource:'platform-24h'},false]]) {
+    const fx=makeRecoveryEnv(RB_NEW_REASON,{},pricing);
+    const r=await fx.runner.recoverShopDay('jianshang',DATE);
+    assert.equal(r.ok,ok,JSON.stringify(r));
+    assert.equal(fx.spy.calls.runPlan.length,0);
+  }
+});
+
+test('已暂停店未确认单份暂停前停止派发并登记复核，其它店不受影响', async () => {
+  const env=makeEnv();
+  env.writeCfg();
+  const spy=makeSpyDeps({});
+  const clock={ms:T0};
+  const flightDir=path.join(env.root,'flight');
+  const {EnableFlight}=require('../src/engine/enable-flight');
+  const f=new EnableFlight(flightDir,()=>clock.ms);
+  f.init();
+  const runner=makeRunner(env,spy,clock,{flightDir});
+  f.confirmPause('jin',f.pause('jin'));
+  await runner.tick();
+  assert.equal(byShop(spy,'瑾漂亮潮流服饰').length,1);
+  assert.deepEqual(f.reviews().map(x=>x.shop),['jin']);
+  assert.equal(byShop(spy,'敏敏高定私服').length,3);
+  await runner.tick();
+  assert.equal(byShop(spy,'瑾漂亮潮流服饰').length,1);
+  const review=f.reviews()[0];f.reviewed(review.shop,review.token);
+  await runner.tick();
+  assert.equal(byShop(spy,'瑾漂亮潮流服饰').length,2);
+  const r=realScheduler.loadLedger(runner.ledgerFile).days[realScheduler.shanghaiParts(T0).date].shops.jin;
+  assert.equal(r.plans,2);
+  assert.equal(r.entries[1].status,'success');
+  assert.equal(r.entries[2].status,'success');
+});
+
+test('首页恢复入口重读同店保护状态，当天暂停可发布，跨日、换账号、停用时不再导航',async()=>{
+  const env=makeEnv(),clock={ms:T0},flightDir=path.join(env.root,'flight');
+  const f=new (require('../src/engine/enable-flight').EnableFlight)(flightDir,()=>clock.ms);
+  f.init();env.writeCfg();
+  const runner=makeRunner(env,makeSpyDeps({}),clock,{flightDir,readers:{openChengfangShop:a=>a}});
+  const accountId='1880000000000001';
+  const args=await runner.openShop({shopCfg:{...SHOPS[1],accountId}});
+  const get=args.publisherManagementUrl;
+  assert.equal(get(),require('./shop-profile.cjs').managementUrlFor({accountId}));
+  env.writeCfg({enabled:false});assert.equal(get(),null);
+  env.writeCfg({shops:[{...SHOPS[1],accountId:'1234567890123456'}]});assert.equal(get(),null);
+  env.writeCfg();clock.ms+=86400000;assert.equal(get(),null);clock.ms=T0;
+  f.confirmPause('min',f.pause('min'));assert.equal(get(),require('./shop-profile.cjs').managementUrlFor({accountId}));
+});
+
+test('历史隔离不能误封同店新日未提交份，也不能释放旧份、错号、篡改、已有提交',()=>{
+  const {proveNoPublicationPreOpen:prove}=require('./run-plans.cjs');
+  const root=tmpRoot(),state=path.join(root,'state'),attempts=path.join(root,'attempts');
+  const prior='2026-10-23';
+  const frozen=rbFrozen({confirmationId:'archived',businessDate:prior,runId:'plan-scheduler-'+prior+'-fedcba9876543210',productIds:['old']});
+  frozen.manifestHash=wf.manifestHash(frozen);
+  const original={...rbHistPair(prior,1,frozen.manifestHash,RB_ACCOUNT).init,status:'unknown'};
+  const archived={...original,status:'expired-unresolved',quarantine:{date:'2026-10-24',account:RB_ACCOUNT,original,active:{frozen}}};
+  const data={consumed:{archived}};
+  const scope={shop:'fixture',accountId:RB_ACCOUNT,runId:RB_RUN_ID,planNumber:2};
+  writeJson(state,{businessDate:DATE,plans:[{planNumber:1,status:'success'}]});
+  writeJson(attempts,data);
+  const check=(over={})=>prove(state,attempts,DATE,{...scope,...over}).ok;
+  assert.equal(check(),true);
+  assert.deepEqual(readJson(attempts),data);
+  for(const over of [{planNumber:1},{accountId:'123456'},{runId:frozen.runId},{runId:null},{planNumber:null}])assert.equal(check(over),false);
+  for(const mutate of [
+    a=>a.consumed.archived.quarantine.date='2026-10-26',
+    a=>a.consumed.archived.quarantine.active.frozen.productIds=['changed'],
+    a=>a.consumed.archived.quarantine.original.planNumber=3,
+    a=>a.consumed.archived.quarantine.original.status='success',
+    a=>a.finalConsumed={archived:original},
+    a=>a.consumed.current={...original,planNumber:2,businessDate:DATE},
+  ]){
+    const copy=structuredClone(data);mutate(copy);writeJson(attempts,copy);assert.equal(check(),false);
+  }
+});
+
+test('已超标店逐份确认暂停，最后一份核验失败保留成功回执且不重新提交',async()=>{
+  const env=makeEnv();env.writeCfg();
+  const spy=makeSpyDeps({}),clock={ms:T0},flightDir=path.join(env.root,'flight');
+  const f=new (require('../src/engine/enable-flight').EnableFlight)(flightDir,()=>clock.ms);
+  f.init();f.confirmPause('jin',f.pause('jin'));
+  const events=[],run=spy.deps.runPlan;
+  spy.deps.runPlan=async(b,o)=>{
+    const r=await run(b,o);
+    if (b.shop==='瑾漂亮潮流服饰') {
+      assert.equal(typeof o.checkPublishedPause,'function');
+      events.push('publish'+o.planNumber);
+      await new Promise(resolve=>setImmediate(resolve));
+      events.push('pause'+o.planNumber);
+      r.postPublishPause={planId:r.planId,confirmed:o.planNumber!==3};
+    }
+    return r;
+  };
+  const runner=makeRunner(env,spy,clock,{flightDir});
+  await runner.tick();await runner.tick();
+  assert.deepEqual(events,['publish1','pause1','publish2','pause2','publish3','pause3']);
+  const r=realScheduler.loadLedger(runner.ledgerFile).days[realScheduler.shanghaiParts(T0).date].shops.jin;
+  assert.equal(r.plans,3);assert.equal(r.entries[3].status,'success');
+  assert.equal(r.entries[3].postPublishPause.confirmed,false);
+  assert.deepEqual(f.reviews().map(x=>x.shop),['jin']);
 });

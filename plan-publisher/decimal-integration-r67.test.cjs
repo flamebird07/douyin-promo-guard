@@ -32,6 +32,7 @@ function makeFakePage(stateOver) {
   const calls = { fills: [], commissionFix: 0, directPayFix: 0, guidance: 0, nameWrites: [], publishClicks: 0, observes: 0 };
   const page = {
     evaluate: async (fn, arg) => {
+      if (fn === require('./suggested-roi.cjs').suggestedRoiInPage) return state.suggestion;
       if (fn === require('./roi-period.cjs').roiPeriodInPage) return '24h';
       if (fn === guard.pageObserve) {
         calls.observes++;
@@ -60,6 +61,7 @@ function makeFakePage(stateOver) {
       }
       if (fn === guard.actionApply) {
         if (arg && arg.op === 'publish-plan') { calls.publishClicks++; throw new Error('r67-fake-page-received-publish-click'); }
+        if (state.apply && arg.kind === 'roi') state.roi = arg.value;
         calls.fills.push({ kind: arg.kind, value: arg.value, index: arg.index, observation: arg.observation });
         return { filled: true, field: arg.kind };
       }
@@ -78,12 +80,23 @@ function makeDriver(page, bizOver, settingsReadbackSettleMs = 20) {
     boundAccounts: ['79863866', '9zmao_fushi'], productsPerPlan: 30,
     creationUrl: 'https://qianchuan.jinritemai.com/uni-creation/overall-product-multi?aavid=' + ACCOUNT,
     opened: {}, projectRoot: __dirname, planNumber: 1, runId: 'r67-offline',
-    settingsReadbackSettleMs,
+    settingsReadbackSettleMs, useSuggestedRoi:bizOver?.useSuggestedRoi, suggestionTimeoutMs:1200,
   });
 }
 
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
+
+test('平台建议 ROI 独立于跑动目标，读取失败禁止填入目标价', async () => {
+  for (const suggestion of [4.67, 6.8, 12.5, null]) {
+    const {page,calls}=makeFakePage({roi:'',suggestion,apply:true});
+    const result=await makeDriver(page,{roi:10.5,useSuggestedRoi:true}).configurePlan({businessDate:BUSINESS_DATE});
+    assert.equal(result.ok, suggestion!==null);
+    assert.deepEqual(calls.fills.map(f=>f.value),suggestion===null ? [] : [String(suggestion)]);
+    if (suggestion===null) assert.equal(result.reason,'platform-suggested-roi-unavailable');
+    else assert.equal(result.suggestedRoi,suggestion);
+  }
+});
 
 // ── A: decimal-canonical fill-skip + settings match through the REAL helper ──
 test('A1 roi 15.00 / budget 300 succeeds with ZERO extra fills (decimal canonical, not Number)', async () => {

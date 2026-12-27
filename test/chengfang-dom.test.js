@@ -28,6 +28,7 @@ const {
   clickChengfangSubTab,
   readChengfangBatchBarInPage,
   advanceChengfangPlanViewInPage,
+  navigateChengfangPlanViewInPage,
   readChengfangAccountInPage,
   parseBalanceTextToCents,
   readQianchuanBalanceInPage,
@@ -41,6 +42,9 @@ let page;
 before(async () => {
   browser = await launchTestBrowser({ args: ['--window-size=1200,800'] });
   page = await browser.newPage();
+  // 在本机截获全部请求，使用生产要求的可信页面上下文测试浮窗。
+  await page.route('**/*',route=>route.fulfill({status:200,contentType:'text/html',body:'<body></body>'}));
+  await page.goto('https://qianchuan.jinritemai.com/overall-prom');
 });
 
 after(async () => {
@@ -67,14 +71,14 @@ test('新账户乘方页：关闭介绍浮层 → 商品 → 计划视图后才�
       };
     </script>`);
   assert.strictEqual((await page.evaluate(advanceChengfangPlanViewInPage)).action, 'dismiss-intro');
-  assert.strictEqual((await page.evaluate(advanceChengfangPlanViewInPage)).action, 'open-product');
-  assert.strictEqual((await page.evaluate(advanceChengfangPlanViewInPage)).action, 'open-plan-view');
+  assert.strictEqual((await page.evaluate(navigateChengfangPlanViewInPage)).action, 'open-product');
+  assert.strictEqual((await page.evaluate(navigateChengfangPlanViewInPage)).action, 'open-plan-view');
   assert.strictEqual((await page.evaluate(readChengfangAccountInPage)).hasSubTabs, true);
-  assert.strictEqual((await page.evaluate(advanceChengfangPlanViewInPage)).action, 'none');
+  assert.strictEqual((await page.evaluate(navigateChengfangPlanViewInPage)).action, 'none');
 });
 
 test('商品行文字不能冒充计划标签；引导只点唯一跳过按钮', async () => {
-  await page.setContent('<div>商品自选</div><div>全店托管</div><div role="dialog" id="guide"><p>产品引导</p><button onclick="this.parentElement.remove()"><span>跳过</span></button></div><button id="other">跳过</button>');
+  await page.setContent('<div>商品自选</div><div>全店托管</div><div role="dialog" class="product-guide" id="guide"><p>产品引导</p><button onclick="this.parentElement.remove()"><span>跳过</span></button></div><button id="other">跳过</button>');
   assert.equal((await page.evaluate(readChengfangAccountInPage)).hasSubTabs, false);
   assert.equal((await page.evaluate(advanceChengfangPlanViewInPage)).action, 'skip-guide');
   assert.equal(await page.locator('#guide').count(), 0);

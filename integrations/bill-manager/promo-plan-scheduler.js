@@ -997,6 +997,7 @@ function createScheduler(opts = {}) {
           const freshLimit = resolveShopPlansPerDay(freshShop, cfg.plansPerShopPerDay);
           finalLimit = freshLimit;
           if (rec.plans >= freshLimit) break;
+          if (o.awaitingPause?.(shopId)) { stopped = 'pause-pending'; break; }
           let freshBusiness = null;
           try { freshBusiness = buildBusiness(freshShop, { dailyBudget: cfg.dailyBudget, plansPerShopPerDay: freshLimit, nowMs }); }
           catch (e) { stopped = 'business-profile-failed'; break; }
@@ -1047,7 +1048,12 @@ function createScheduler(opts = {}) {
             } else {
               rec.entries[planNumber].enable = 'enable-unsupported';
             }
+            if (r.postPublishPause) rec.entries[planNumber].postPublishPause = r.postPublishPause;
             saveLedger(ledgerFile, ledger);
+            if (r.postPublishPause?.confirmed===false && rec.plans<finalLimit) {
+              stopped='pause-pending';
+              break;
+            }
             continue;
           }
           // 失败/未知：记录真实 reason 后停止本店（其他店继续）；未知绝不重放。
@@ -1125,7 +1131,7 @@ function createScheduler(opts = {}) {
         // fresh 重取发现的店身份/配置漂移：诚实 failed 并停止本店后续派发（绝不静默换店换号）。
         else if (stopped === 'shop-missing' || stopped === 'shop-identity-changed'
           || stopped === 'shop-account-changed' || stopped === 'business-profile-failed') rec.status = 'failed';
-        else if (stopped === 'disabled' || stopped === 'cross-day') rec.status = 'partial';
+        else if (stopped === 'disabled' || stopped === 'cross-day' || stopped === 'pause-pending') rec.status = 'partial';
         else if (rec.plans >= finalLimit) { rec.status = 'success'; rec.error = null; }
         else rec.status = 'unknown';
         if (stopped !== 'preparation-stopped' && stopped !== 'unsubmitted' && rec.status !== 'success') {

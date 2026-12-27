@@ -46,7 +46,7 @@ function setup(t, {
 }
 
 // ── 基础停机条件 ─────────────────────────────────────────────────
-test('停止后立即启动：等待旧读取结束，再遍历全部店铺；同轮最多 2 家并行', async (t) => {
+test('停止后立即启动：等待旧读取结束，再遍历全部店铺；同轮逐店串行', async (t) => {
   const clock = makeClock(shanghaiMs('2026-09-27', '10:00'));
   const { monitor } = setup(t, { clock });
   monitor.config.shops = [{ id: 'a', enabled: true }, { id: 'b', enabled: true }, { id: 'c', enabled: true }];
@@ -66,15 +66,14 @@ test('停止后立即启动：等待旧读取结束，再遍历全部店铺；�
   t.after(() => { release(); monitor.stop(); });
   monitor.start();
   await waitFor(() => calls.length >= 1);
-  // 有界并行：第二家应与第一家重叠开始，但峰值不超过 2
-  await waitFor(() => peak >= 2 || calls.length >= 2, 2000);
-  assert.ok(peak <= 2, `并行上限为 2，实际 peak=${peak}`);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(calls,['a'],'前店未结束，不得启动后店');
   monitor.stop();
   monitor.start();
   assert.equal(monitor.schedule.nextRunAt, null);
   release();
   await waitFor(() => calls.length >= 4, 3000);
-  assert.ok(peak <= 2, `并行上限为 2，实际 peak=${peak}`);
+  assert.equal(peak,1);
   // 结果按配置顺序归集（不串店）
   assert.ok(calls.includes('a') && calls.includes('b') && calls.includes('c'));
 });
@@ -124,18 +123,18 @@ test('演练模式：全店超标 → 记录"将关闭哪些广告"，绝不执�
   assert.match(trig.reason, /全店触发/);
 });
 
-test('演练模式：100元/100单恰好等于阈值 → 不触发', async (t) => {
-  const { monitor } = setup(t, { costCents: 10000, orders: 100 });
+test('演练模式：100元/100单恰好等于阈值且全开 → 不触发', async (t) => {
+  const { monitor } = setup(t, { costCents: 10000, orders: 100, ads: ADS.slice(0,3) });
   const r = await monitor.pollOnce('test');
   assert.strictEqual(r.results[0].over, false);
   assert.strictEqual(monitor.triggers.length, 0);
 });
 
-test('演练模式：0 单有消耗按同一公式（50 元内保护，不再阻止）', async (t) => {
+test('演练模式：0 单有消耗按同一公式（不足 20 元保护）', async (t) => {
   const { monitor, reader, controller } = setup(t, { costCents: 1200, orders: 0 });
   const r = await monitor.pollOnce('test');
   const res = r.results[0];
-  assert.strictEqual(res.status, 'pending', '本轮回读 mixed + 零动作 → 待收敛；不是 blocked');
+  assert.strictEqual(res.status, 'ok', '保护期内不安排混合状态收敛');
   assert.strictEqual(res.decision, 'spend_protected');
   assert.strictEqual(res.spendProtected, true);
   assert.strictEqual(res.pauseEligible, false);

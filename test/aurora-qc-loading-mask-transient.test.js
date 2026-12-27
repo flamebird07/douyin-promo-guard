@@ -163,6 +163,12 @@ function addLoadingMask(root, attrs) {
   root.appendChild(mask);
   return mask;
 }
+function addStatusMask(root) {
+  const mask = root.appendChild(new FakeNode('div', { class: 'mask-jRoEBM' }));
+  const status = mask.appendChild(new FakeNode('div', { class: 'content-ZvQzrS', role: 'status' }));
+  for (let i = 0; i < 6; i++) status.appendChild(new FakeNode('span'));
+  return { mask, status };
+}
 function addIntro(root, { withClose } = {}) {
   const wrap = new FakeNode('div', { class: 'tools-vmok-plugin-modal__wrap ocean-vmok-plugin-oc-modal-wrap' });
   root.appendChild(wrap);
@@ -249,6 +255,66 @@ test('L3 空壳 mask 持续至预算耗尽 → blocked，零点击，不放行',
   assert.equal(page._n, 4, '首次 + 3 次有界重读');
   assert.equal(audits.filter((a) => a.result === 'transient-reread').length, 3);
   assert.ok(audits.some((a) => a.result === 'blocked'));
+});
+
+test(':2 双遮罩消失后正常回读，重读期间零点击', async () => {
+  const dom = makeDom();
+  const { mask, status } = addStatusMask(dom.root);
+  const aurora = addLoadingMask(dom.root);
+  const { page, audits, audit } = makeScriptedPage(dom, {
+    beforeProbe(n) {
+      if (n === 3) {
+        removeNode(mask);
+        removeNode(aurora);
+      }
+    },
+  });
+  const result = await dismissKnownChengfangOverlays({ page, audit, transientGapMs: 1 });
+  assert.equal(result.state, 'none');
+  assert.equal(result.dismissed, false);
+  assert.equal(page._n, 3);
+  assert.equal(audits.filter((a) => a.result === 'transient-reread' && /unknown-overlay:2/.test(a.reason)).length, 2);
+  assert.equal(mask.clicked + status.clicked + aurora.clicked, 0);
+});
+
+test(':2 双遮罩持续时耗尽即阻断，并保留两候选诊断', async () => {
+  const dom = makeDom();
+  const aurora = addLoadingMask(dom.root);
+  const { mask } = addStatusMask(dom.root);
+  const { page, audits, audit } = makeScriptedPage(dom);
+  const result = await dismissKnownChengfangOverlays({ page, audit, transientGapMs: 1, maxTransientRereads: 2 });
+  assert.equal(result.state, 'blocked');
+  assert.equal(result.reason, 'unknown-overlay:2');
+  assert.equal(result.unknownDiag.length, 2);
+  assert.equal(result.unknownDiag[1].children[0].role, 'status');
+  assert.equal(result.coexistDiag.dangerText, false);
+  assert.equal(page._n, 3);
+  assert.equal(audits.at(-1).result, 'blocked');
+  assert.match(audits.at(-1).reason, /unknown-overlay:2/);
+  assert.equal(mask.clicked + aurora.clicked, 0);
+});
+
+test(':2 精确匹配才重读，点击探针、孤立状态遮罩和业务控件均立即阻断', () => {
+  const dom = makeDom();
+  const aurora = addLoadingMask(dom.root);
+  const { mask, status } = addStatusMask(dom.root);
+  const probe = (click, url = QC_URL) => runInPage(handleChengfangOverlayInPage, { click }, { document: dom.document, url });
+  assert.equal(probe(true).state, 'blocked');
+  assert.equal(probe(false, 'https://qianchuan.jinritemai.com/home').state, 'blocked');
+  status.attrs.role = 'alert';
+  assert.equal(probe(false).state, 'blocked');
+  status.attrs.role = 'status';
+  const control = status.appendChild(new FakeNode('button'));
+  assert.equal(probe(false).state, 'blocked');
+  removeNode(control);
+  const third = dom.root.appendChild(new FakeNode('div', { class: 'business-confirm' }, '确认删除'));
+  assert.equal(probe(false).state, 'blocked');
+  removeNode(third);
+  removeNode(aurora);
+  const result = probe(false);
+  assert.equal(result.state, 'blocked');
+  assert.ok(result.blockers.includes('unknown-overlay:1'));
+  assert.equal(mask.clicked + control.clicked + third.clicked, 0);
 });
 
 test('L4 畸形：同 class 带文本 → 立即 blocked，不进 transient', () => {

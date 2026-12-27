@@ -1,4 +1,5 @@
 'use strict';
+const { isHundred } = require('../adapters/plan-pagination');
 
 /**
  * 乘方暂停执行器 v2（可审查流程，fail-closed）。
@@ -196,13 +197,22 @@ function markTargetConfirmed(result, view, planId) {
 
 // ── 全店托管：读取开关状态；已关闭跳过；开启才关闭 ──────────────────
 
+async function readManagedPlans(controller, page, fail) {
+  try {
+    await controller.preparePlanList?.({ page, tab: '全店托管' });
+    const view = await scanPlanRows(controller, page, '全店托管');
+    if (view) return view;
+    throw new Error('视图读取失败');
+  } catch (error) {
+    fail('tuoguan', V_READ_FAILED, '全店托管无法确认清单或空态证据：' + error.message);
+    return null;
+  }
+}
+
 async function pauseTuoguan({ controller, page, result, dryRun, requestGate, fail, audit, config, now = Date.now, stopRequested = () => false, timing }) {
   await controller.switchView({ page, tab: '全店托管' });
-  const view = await readViewFor(controller, page, '全店托管');
-  if (!view) {
-    fail('tuoguan', V_READ_FAILED, '全店托管视图读取失败（不当作无计划）');
-    return false;
-  }
+  const view = await readManagedPlans(controller, page, fail);
+  if (!view) return false;
   const rows = view.rows || [];
   if (rows.length === 0) {
     // 空态证据：分页 total 必须显式为 0，缺失分页字段不当作空
@@ -237,6 +247,7 @@ async function pauseTuoguan({ controller, page, result, dryRun, requestGate, fai
     return true;
   }
   for (const r of open) {
+    if (view.multiPage) await confirmManagedTarget(controller, page, r);
     // 每个真正发出的托管关闭请求前：停止/时段/跨日/门槛
     const g = requestGate();
     if (!g.ok) { fail('tuoguan', V_PARTIAL_FAILED, `停止发出托管关闭请求：${g.reason}`); return false; }
@@ -306,6 +317,7 @@ async function pauseTuoguan({ controller, page, result, dryRun, requestGate, fai
 
 async function pauseZixuan({ controller, page, shopCfg, result, dryRun, requestGate, fail, audit, config, now = Date.now, stopRequested = () => false, timing }) {
   await controller.switchView({ page, tab: '商品自选' });
+  await controller.preparePlanList?.({ page, tab: '商品自选' });
   const firstView = await readViewFor(controller, page, '商品自选');
   if (!firstView) {
     fail('zixuan', V_READ_FAILED, '商品自选视图读取失败（不当作无计划）');
@@ -313,7 +325,7 @@ async function pauseZixuan({ controller, page, shopCfg, result, dryRun, requestG
   }
   // 确保 100条/页（已满足则幂等跳过）
   const ps = firstView.pagination && firstView.pagination.pageSize;
-  if (!ps || !String(ps).includes('100')) {
+  if (!isHundred(ps) && firstView.pagination.total !== 0) {
     await controller.switchPageSize({ page, size: '100条/页' });
   }
   const view0 = await readViewFor(controller, page, '商品自选');
@@ -363,7 +375,8 @@ async function pauseZixuan({ controller, page, shopCfg, result, dryRun, requestG
 
     if (targets.length === 0) {
       const pag = view.pagination || {};
-      if (!pag.hasNext) break;
+      if (pag.hasNext === false) break;
+      if (pag.hasNext !== true) throw new Error('计划分页结束标记不明确，停止扫描');
       const next = await controller.clickNextPage({ page });
       pageVisits += 1;
       if (pageVisits > MAX_PAGE_VISITS) {
@@ -371,7 +384,7 @@ async function pauseZixuan({ controller, page, shopCfg, result, dryRun, requestG
         return false;
       }
       if (!next || next.clicked !== true) {
-        if (next && next.atEnd) break;
+        if (next && next.atEnd) throw new Error('计划下一页标记变化，停止扫描');
         fail('zixuan', V_PARTIAL_FAILED, `翻页失败：${(next && next.reason) || '未知'}（停止，防止页码位移漏处理）`);
         return false;
       }
@@ -407,6 +420,54 @@ async function readViewFor(controller, page, tab) {
   if (!v || v.error) return null;
   if (v.rows && v.rows.error) return null;
   return { rows: (v.rows && v.rows.rows) || [], pagination: v.pagination || {} };
+}
+
+// A batch submit or a refresh may take us back to page one. Locate the
+// original targets by ID, never by row position. A retry needs one live page.
+async function readTargetRows(controller, page, tab, targetIds, forRetry = false) {
+  const refreshed = await controller.refreshView?.({ page, tab });
+  if (refreshed?.warning) throw new Error(refreshed.warning);
+  if (!refreshed?.refreshed) await controller.preparePlanList?.({ page, tab });
+  return scanPlanRows(controller, page, tab, targetIds, forRetry);
+}
+
+async function confirmManagedTarget(controller, page, target) {
+  const tab = '全店托管';
+  await controller.ensureFirstPage({page, tab});
+  const current = await scanPlanRows(controller, page, tab, [target.id], true);
+  const row = current?.rows.find(r => r.id === target.id);
+  if (!row || row.switchChecked !== target.switchChecked) throw new Error('托管计划位置或状态已变化，停止切换');
+}
+
+// With no target IDs, enumerate the entire inventory before issuing row actions.
+async function scanPlanRows(controller, page, tab, targetIds, currentPageOnly = false) {
+  let view = await readViewFor(controller, page, tab);
+  if (!view || !view.pagination.hasNext) return view;
+  const missing = new Set(targetIds?.map(String));
+  const rows = [];
+  const seen = new Set();
+  const total = view.pagination.total;
+  for (let n = 1; n <= MAX_PAGE_VISITS; n++) {
+    const pag = view.pagination;
+    if (Number(pag.activePage) !== n || pag.total !== total || !isHundred(pag.pageSize) ||
+        pag.hasNext !== (n * 100 < total) || view.rows.length !== Math.min(100, total - (n-1)*100)) {
+      throw new Error('操作后计划分页不完整');
+    }
+    for (const row of view.rows) {
+      if (!row.id || seen.has(row.id)) throw new Error('操作后计划 ID 缺失或跨页重复');
+      seen.add(row.id);
+      missing.delete(String(row.id));
+      rows.push(row);
+    }
+    if ((targetIds && !missing.size) || !pag.hasNext) {
+      if (currentPageOnly) return view;
+      return { ...view, rows, multiPage: true };
+    }
+    if (n === MAX_PAGE_VISITS || !(await controller.clickNextPage({page}))?.clicked) break;
+    view = await readViewFor(controller, page, tab);
+    if (!view) return null;
+  }
+  throw new Error('操作后计划翻页未完成');
 }
 
 // ── 落地确认（有界轮询，暂停/开启共用）──────────────────────────────
@@ -501,10 +562,7 @@ async function confirmLanding(o) {
     const p = (async () => {
       // 2026-09-21：新 UI 列表为 URL 快照，同页重复读取不会更新 → 回读前强制刷新
       // （旧 UI/无该方法时为空操作，语义不变）。
-      if (controller.refreshView) {
-        await controller.refreshView({ page, tab: view });
-      }
-      const v = await readViewFor(controller, page, view);
+      const v = await readTargetRows(controller, page, view, targetIds);
       if (!v) {
         const e = new Error(`${view}强制新扫描回读失败`);
         e.reason = e.message;
@@ -815,7 +873,6 @@ async function pausePageTargets({ controller, page, shopCfg, targets, rows, resu
     fail('zixuan', V_PARTIAL_FAILED, `批量暂停请求${clickError ? '可能已发出但' : ''}落地轮询回读失败：结果未知，停止`);
     return false;
   }
-  const postRows = landing.rows;
   const failed = landing.failed;
   const notFound = landing.notFound;
   for (const id of landing.confirmed) {
@@ -880,7 +937,7 @@ async function pausePageTargets({ controller, page, shopCfg, targets, rows, resu
         note: `首次暂停回读仍有 ${failed.length}/${targetIds.length} 个未落地，仅对未落地目标同会话重试一次（已重新核验状态/身份/停止/时段，不反向切换、不扩范围）`,
       });
       return pausePageTargets({
-        controller, page, shopCfg, targets: retryTargets, rows: postRows, result, dryRun,
+        controller, page, shopCfg, targets: retryTargets, rows: retryPlan.rows, result, dryRun,
         processed, drySeen, requestGate, fail, audit, config, now, stopRequested, retryAttempt: 1, timing,
       });
     }
@@ -916,8 +973,7 @@ async function prepareRetry(o) {
   }
   // 2026-09-21：新 UI 列表是 URL 快照——重试判定前必须刷新，否则用陈旧快照重发
   // （旧 UI/无该方法时为空操作）。
-  if (controller.refreshView) await controller.refreshView({ page, tab: '商品自选' }).catch(() => {});
-  const fresh = await readViewFor(controller, page, '商品自选');
+  const fresh = await readTargetRows(controller, page, '商品自选', failed, true);
   if (!fresh) {
     fail('zixuan', V_PARTIAL_FAILED, '重试前重新读取商品自选视图失败：结果未知，不重试');
     return { ok: false };
@@ -938,7 +994,7 @@ async function prepareRetry(o) {
     return { ok: false };
   }
   audit({ kind: eventKind, event: 'retry-precheck', view: '商品自选', landed, stillPending, note: '重试前已重新核验停止/时段/配置门槛、页面身份与真实开关状态' });
-  return { ok: true, landed, stillPending };
+  return { ok: true, landed, stillPending, rows };
 }
 
 /**
@@ -992,6 +1048,7 @@ async function restoreManagementPageForReadback({ controller, page, shopCfg, man
 
     // 2) 切到目标子标签（商品自选）
     await controller.switchView({ page, tab: wantTab });
+    await controller.preparePlanList?.({ page, tab: wantTab });
 
     // 3) 商品自选需确保 100条/页，并核验分页位置与完整性
     let pageSize = null;
@@ -1001,7 +1058,7 @@ async function restoreManagementPageForReadback({ controller, page, shopCfg, man
       let v = await readViewFor(controller, page, wantTab);
       if (!v) return { ok: false, reason: '恢复后商品自选视图读取失败' };
       const ps = v.pagination && v.pagination.pageSize;
-      if (!ps || !String(ps).includes('100')) {
+      if (!isHundred(ps)) {
         await controller.switchPageSize({ page, size: '100条/页' });
         v = await readViewFor(controller, page, wantTab);
         if (!v) return { ok: false, reason: '恢复后切换100条/页失败，视图读取失败' };
@@ -1009,7 +1066,7 @@ async function restoreManagementPageForReadback({ controller, page, shopCfg, man
       pageSize = (v.pagination && v.pagination.pageSize) || null;
       pageNo = (v.pagination && v.pagination.activePage != null) ? Number(v.pagination.activePage) : null;
       total = (v.pagination && v.pagination.total != null) ? v.pagination.total : null;
-      if (!pageSize || !String(pageSize).includes('100')) {
+      if (!pageSize || !isHundred(pageSize)) {
         return { ok: false, reason: `恢复后每页条数核验失败（当前 ${pageSize || '缺失'}），回读范围不可确认` };
       }
       // 分页位置核验：无法确定当前页码 → 回读起点不可信
@@ -1042,19 +1099,23 @@ async function verifyAllPaused({ controller, page, result }) {
 
   for (const region of scope) {
     // 2026-09-21：新 UI 列表为快照，全量回读前刷新一次取最新数据（旧 UI 空操作）
-    if (controller.refreshView) await controller.refreshView({ page, tab: region }).catch(() => {});
-    await controller.switchView({ page, tab: region });
+    const refreshed = await controller.refreshView?.({ page, tab: region });
+    if (refreshed?.warning) throw new Error(refreshed.warning);
+    if (!refreshed?.planListReady) {
+      await controller.switchView({ page, tab: region });
+      if (controller.preparePlanList) await controller.ensureFirstPage({ page, tab: region });
+    }
     const first = await readViewFor(controller, page, region);
     if (!first) {
       scanError = `全量回读：${region} 视图读取失败`;
       break;
     }
     // 商品自选确保 100条/页
-    if (region === '商品自选' && first.pagination && first.pagination.pageSize && !String(first.pagination.pageSize).includes('100')) {
+    if (region === '商品自选' && first.pagination && first.pagination.pageSize && !isHundred(first.pagination.pageSize)) {
       await controller.switchPageSize({ page, size: '100条/页' });
     }
     // 从第一页开始扫描（只读分页导航；避免承接上次操作后的非首页）
-    await controller.ensureFirstPage({ page }).catch(() => {});
+    if (!controller.preparePlanList) await controller.ensureFirstPage({ page, tab: region });
 
     let regionTotal = null;
     let regionSeen = 0;
@@ -1098,7 +1159,8 @@ async function verifyAllPaused({ controller, page, result }) {
       }
       if (!okRows) break;
       regionSeen += view.rows.length;
-      if (!pag.hasNext) break;
+      if (pag.hasNext === false) break;
+      if (pag.hasNext !== true) throw new Error('计划分页结束标记不明确，停止扫描');
       const next = await controller.clickNextPage({ page });
       visits += 1;
       if (visits > MAX_PAGE_VISITS) {
@@ -1247,7 +1309,7 @@ async function executeChengfangEnable(p) {
   try {
     // 贴近真正点击的最终检查（与暂停一致的双重保护：核验前 check → 异步身份复核 → 复核后再次 check）
     if (!dryRun && typeof controller.setBeforeDispatch === 'function') {
-      controller.setBeforeDispatch(async ({ page: pg }) => {
+      controller.setBeforeDispatch(async ({ page: pg, stage='click' }) => {
         const g0 = requestGate();
         if (!g0.ok) throw new DataGuardError(g0.reason);
         const id = await controller.verifyIdentity({ page: pg, shopCfg })
@@ -1257,6 +1319,12 @@ async function executeChengfangEnable(p) {
         }
         const g1 = requestGate();
         if (!g1.ok) throw new DataGuardError(g1.reason);
+        if (p.permit) {
+          if (id.pageAccountId !== identity.pageAccountId) throw new DataGuardError('开启账户变化');
+          const {view,plans} = result.dispatchTarget;
+          p.permit.dispatch(id,view,plans,stage);
+          return p.permit;
+        }
       });
     }
 
@@ -1289,11 +1357,8 @@ async function executeChengfangEnable(p) {
 
 async function enableTuoguan({ controller, page, result, dryRun, requestGate, fail, audit, config, now = Date.now, stopRequested = () => false }) {
   await controller.switchView({ page, tab: '全店托管' });
-  const view = await readViewFor(controller, page, '全店托管');
-  if (!view) {
-    fail('tuoguan', V_READ_FAILED, '全店托管视图读取失败（不当作无计划）');
-    return false;
-  }
+  const view = await readManagedPlans(controller, page, fail);
+  if (!view) return false;
   const rows = view.rows || [];
   if (rows.length === 0) {
     const pag = view.pagination || {};
@@ -1327,6 +1392,7 @@ async function enableTuoguan({ controller, page, result, dryRun, requestGate, fa
     return true;
   }
   for (const r of closed) {
+    if (view.multiPage) await confirmManagedTarget(controller, page, r);
     const g = requestGate();
     if (!g.ok) { fail('tuoguan', V_PARTIAL_FAILED, `停止发出托管开启请求：${g.reason}`); return false; }
     let danger;
@@ -1343,6 +1409,7 @@ async function enableTuoguan({ controller, page, result, dryRun, requestGate, fa
     let clickError = null;
     try {
       // 托管开启弹窗结构未实测：若出现确认弹窗且无法精确匹配，控制器内部阻断（不盲点确定）
+      result.dispatchTarget = {view:'全店托管',plans:[String(r.id)]};
       await controller.clickRowSwitch({ page, planId: r.id, expectAction: 'shop_enable' });
     } catch (e) {
       clickError = e;
@@ -1391,13 +1458,14 @@ async function enableTuoguan({ controller, page, result, dryRun, requestGate, fa
 
 async function enableZixuan({ controller, page, shopCfg, result, dryRun, requestGate, fail, audit, config, now = Date.now, stopRequested = () => false }) {
   await controller.switchView({ page, tab: '商品自选' });
+  await controller.preparePlanList?.({ page, tab: '商品自选' });
   const firstView = await readViewFor(controller, page, '商品自选');
   if (!firstView) {
     fail('zixuan', V_READ_FAILED, '商品自选视图读取失败（不当作无计划）');
     return false;
   }
   const ps = firstView.pagination && firstView.pagination.pageSize;
-  if (!ps || !String(ps).includes('100')) {
+  if (!isHundred(ps) && firstView.pagination.total !== 0) {
     await controller.switchPageSize({ page, size: '100条/页' });
   }
   const view0 = await readViewFor(controller, page, '商品自选');
@@ -1444,7 +1512,8 @@ async function enableZixuan({ controller, page, shopCfg, result, dryRun, request
 
     if (targets.length === 0) {
       const pag = view.pagination || {};
-      if (!pag.hasNext) break;
+      if (pag.hasNext === false) break;
+      if (pag.hasNext !== true) throw new Error('计划分页结束标记不明确，停止扫描');
       const next = await controller.clickNextPage({ page });
       pageVisits += 1;
       if (pageVisits > MAX_PAGE_VISITS) {
@@ -1452,7 +1521,7 @@ async function enableZixuan({ controller, page, shopCfg, result, dryRun, request
         return false;
       }
       if (!next || next.clicked !== true) {
-        if (next && next.atEnd) break;
+        if (next && next.atEnd) throw new Error('计划下一页标记变化，停止扫描');
         fail('zixuan', V_PARTIAL_FAILED, `翻页失败：${(next && next.reason) || '未知'}（停止，防止页码位移漏处理）`);
         return false;
       }
@@ -1595,6 +1664,7 @@ async function enablePageTargets({ controller, page, shopCfg, targets, rows, res
 
   let clickError = null;
   try {
+    result.dispatchTarget = {view:'商品自选',plans:targetIds.map(String)};
     await controller.clickBatchEnable({ page, expectedCount: targetIds.length });
   } catch (e) {
     clickError = e;
@@ -1627,7 +1697,6 @@ async function enablePageTargets({ controller, page, shopCfg, targets, rows, res
     fail('zixuan', V_PARTIAL_FAILED, `批量开启请求${clickError ? '可能已发出但' : ''}落地轮询回读失败：结果未知，停止`);
     return false;
   }
-  const postRows = landing.rows;
   const failed = landing.failed;
   const notFound = landing.notFound;
   for (const id of landing.confirmed) {
@@ -1689,7 +1758,7 @@ async function enablePageTargets({ controller, page, shopCfg, targets, rows, res
         note: `首次开启回读仍有 ${failed.length}/${targetIds.length} 个未落地，仅对未落地目标同会话重试一次（已重新核验状态/身份/停止/时段，不反向切换、不扩范围）`,
       });
       return enablePageTargets({
-        controller, page, shopCfg, targets: retryTargets, rows: postRows, result, dryRun,
+        controller, page, shopCfg, targets: retryTargets, rows: retryPlan.rows, result, dryRun,
         processed, drySeen, requestGate, fail, audit, retryAttempt: 1, config, now, stopRequested,
       });
     }
@@ -1717,17 +1786,21 @@ async function verifyAllEnabled({ controller, page, result }) {
 
   for (const region of scope) {
     // 2026-09-21：新 UI 列表为快照，全量回读前刷新一次取最新数据（旧 UI 空操作）
-    if (controller.refreshView) await controller.refreshView({ page, tab: region }).catch(() => {});
-    await controller.switchView({ page, tab: region });
+    const refreshed = await controller.refreshView?.({ page, tab: region });
+    if (refreshed?.warning) throw new Error(refreshed.warning);
+    if (!refreshed?.planListReady) {
+      await controller.switchView({ page, tab: region });
+      if (controller.preparePlanList) await controller.ensureFirstPage({ page, tab: region });
+    }
     const first = await readViewFor(controller, page, region);
     if (!first) {
       scanError = `全量回读：${region} 视图读取失败`;
       break;
     }
-    if (region === '商品自选' && first.pagination && first.pagination.pageSize && !String(first.pagination.pageSize).includes('100')) {
+    if (region === '商品自选' && first.pagination && first.pagination.pageSize && !isHundred(first.pagination.pageSize)) {
       await controller.switchPageSize({ page, size: '100条/页' });
     }
-    await controller.ensureFirstPage({ page }).catch(() => {});
+    if (!controller.preparePlanList) await controller.ensureFirstPage({ page, tab: region });
 
     let regionTotal = null;
     let regionSeen = 0;
@@ -1770,7 +1843,8 @@ async function verifyAllEnabled({ controller, page, result }) {
       }
       if (!okRows) break;
       regionSeen += view.rows.length;
-      if (!pag.hasNext) break;
+      if (pag.hasNext === false) break;
+      if (pag.hasNext !== true) throw new Error('计划分页结束标记不明确，停止扫描');
       const next = await controller.clickNextPage({ page });
       visits += 1;
       if (visits > MAX_PAGE_VISITS) {

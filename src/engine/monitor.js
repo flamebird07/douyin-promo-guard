@@ -46,6 +46,7 @@ const { buildHoldLogFields } = require('../login/auth-failure-text');
 const { shanghaiDate, shanghaiClockText, shanghaiWall, shanghaiMs, nextIntervalDelayMs } = require('../lib/time');
 const { centsToYuan } = require('../lib/money');
 const log = require('../lib/log');
+const displayReadings = require('./display-readings');
 const { loadShopReadHistory, rememberShopRead } = require('./shop-read-history');
 
 const DEFAULT_DATA_DIR = path.join(__dirname, '..', '..', 'data');
@@ -313,6 +314,12 @@ class Monitor {
 
     this._shopReadHistory = loadShopReadHistory(this.auditFile);
     const loaded = this._loadState();
+    if (this.realMode && !this.config.execution.dryRun && this.config.monitor?.chengfang) {
+      try {
+        this._flight = new (require('./enable-flight').EnableFlight)(this.dataDir,()=>this.nowFn());
+        this._flight.init(loaded);
+      } catch(e) { this._flightError = '在途登记初始化失败，禁止开启：'+e.message; }
+    }
     this.batches = loaded.batches || {}; // shopId -> date -> { runs:[], totals:{} }
     // 最近一次会话 Cookie 回写结果（仅元信息：条数/域名/冲突；绝不保存任何 Cookie 值）。
     // 不持久化：重启后清空，避免把上一进程的凭据状态当作本次会话的事实。
@@ -609,6 +616,12 @@ class Monitor {
     return fail(`对照店 checkLogin 未通过/不可用（${tried.join('、')}）：未完成误判排除（不结案）`);
   }
 
+  _flightStatus(shopId) {
+    if(this._flightError) return {error:this._flightError};
+    try { return this._flight?.status(shopId) || {}; }
+    catch(e) { return {error:'在途登记不可读，禁止开启：'+e.message}; }
+  }
+
   /**
    * 今日是否仍需执行开启相位。
    * success（正常开启确认）或 mixed_converged（首查入口经有证据的 mixed 交接、本轮完整回读
@@ -619,6 +632,8 @@ class Monitor {
    */
   _enablePhaseDone(shopId, date) {
     const rec = this.getEnablePhaseRecord(shopId, date);
+    // 当日全量确认暂停后，首查不得再强制开启。恢复交由下一轮费比复核。
+    if (this.batches?.[shopId]?.[date]?.runs?.at(-1)?.allPausedConfirmed === true) return true;
     return !!(rec && (rec.status === 'success' || rec.status === 'mixed_converged' || rec.status === 'exhausted'));
   }
 
@@ -867,7 +882,7 @@ class Monitor {
   }
 
   // ── 模式 ─────────────────────────────────────────────────────────
-  get realMode() { return this.config.execution.realMode === true; }
+  get realMode() { return this.config.execution?.realMode === true; }
   get modeLabel() { return this.realMode ? '真实执行' : '演练模式（只记录不关闭）'; }
 
   /**
@@ -1005,11 +1020,58 @@ class Monitor {
     this._audit({ kind: 'monitor', event: 'start', mode: this.modeLabel, activeShopCount });
     this._saveState();
     this._loopPromise = this._intervalLoop(gen);
+    if (this._flight) {
+      this._flightTimer=setInterval(()=>this._checkLateEnable(gen).catch(e=>
+        this._audit({kind:'late-enable',error:e.message})),60000);
+      this._flightTimer.unref();
+      this._publishTimer=setInterval(()=>this._reviewPublished(gen).catch(e=>
+        this._audit({kind:'post-publish',error:e.message})),3000);
+      this._publishTimer.unref();
+    }
     log.info(`监控已启动（${this.modeLabel}，活动店铺 ${activeShopCount} 家，启动即巡查，之后每 ${this.config.schedule.intervalMinutes} 分钟；暂停无每日时段门槛）`);
     return { ok: true, activeShopCount };
   }
 
+  async _reviewPublished(gen) {
+    if (!this.running || this._gen!==gen || this._reviewingPublished) return;
+    this._reviewingPublished=true;
+    try {
+      for (const {shop,token} of this._flight.reviews()) {
+        if (!this.running || this._gen!==gen) break;
+        if (!this._isShopActive(shop) || this._shopBusy(shop)) continue;
+        const state=this._flight.status(shop);
+        if (state.pending) continue;
+        if (state.held) {
+          const result=await this.joinShopNow(shop,{trigger:'post-publish'});
+          this._audit({kind:'post-publish',shopId:shop,status:result.status,decision:result.decision});
+          if (!result.ok || result.status!=='ok' || result.outcome==='partial') continue;
+        }
+        this._flight.reviewed(shop,token);
+      }
+    } finally { this._reviewingPublished=false; }
+  }
+
+  // A delayed remote write cannot be cancelled here. Recheck only unresolved
+  // conflicts. Reuse shop exclusion, real-mode gates and the existing pause executor.
+  async _checkLateEnable(gen) {
+    if (!this.running || this._gen!==gen || this._checkingFlight || this._cycleRunning) return;
+    this._checkingFlight=true;
+    try {
+      for (const shop of this._activeShops()) {
+        if (!this.running || this._gen!==gen || this._cycleRunning) break;
+        const state=this._flightStatus(shop.id);
+        if (!state.conflict || !this._tryAcquireShop(shop.id,'核验迟到的开启指令')) continue;
+        const token={kind:'pause',aborted:false};
+        this._activeTokens.add(token);
+        try { await this._pollShop(shop,token,'late-enable'); }
+        finally {this._activeTokens.delete(token); this._releaseShop(shop.id);}
+      }
+    } finally {this._checkingFlight=false;}
+  }
+
   stop(opts = {}) {
+    clearInterval(this._flightTimer);
+    clearInterval(this._publishTimer);
     this._gen += 1;          // 使旧循环退出、旧 delay 中断（仅暂停巡查循环）
     this.running = false;
     // 停止在途**暂停巡查**周期：周期内不再发起新的关闭请求（已发出的继续回读确认）。
@@ -1483,6 +1545,7 @@ class Monitor {
       if (completed && !token.aborted && this._onPollComplete) {
         const eligible = Array.isArray(completed.results)
           && completed.results.some((x) => x && x.status !== 'skipped');
+      // 2026-11-29 复审整改：现场采集默认关闭，仅当环境变量 PROMO_ORDER_DIAG=1 显式开启。
         if (eligible) {
           try {
             const maybe = this._onPollComplete({
@@ -1545,7 +1608,6 @@ class Monitor {
       // 2026-10-18：罗盘收尾检查点回写审计同样接入 _audit（此前未传，事件不落审计）。
       // 2026-11-27：卡点诊断接线——「找不到 pay_cnt 指标节点」等探测窗口耗尽的失败路径
       // 留现场（页面事实/截图/有界继续观察，只读零点击）；不改任何读取与护栏语义。
-      // 2026-11-29 复审整改：现场采集默认关闭，仅当环境变量 PROMO_ORDER_DIAG=1 显式开启。
       orderReader = createCompassOrderReader({
         loginCfg: this.config.login, nowFn: this.nowFn, audit: (e) => this._audit(e), ...authRecovery,
         ...resolveOrderDiagOptions(),
@@ -1573,6 +1635,11 @@ class Monitor {
     let c = this._coordinators.get(shopCfg.id);
     if (!c) {
       c = new WholeShopCloseCoordinator({
+        onCost: cost => {
+          this._runtime(shopCfg.id).costPreview = cost && { businessDate:cost.businessDate,
+            costCents:cost.valueCents, fetchedAt:cost.fetchedAt, pageUpdatedAt:cost.pageUpdatedAt };
+        },
+        onPair: pair => displayReadings.publish(this._runtime(shopCfg.id), pair, this.nowFn()),
         reader: this._injectedReader || this._makeReader(shopCfg),
         controller: this._injectedController || this._makeController(shopCfg),
         config: this.config,
@@ -1659,7 +1726,7 @@ class Monitor {
     const rule = (this.config.rules || []).find((r) => r.type === 'wholeShopCostPerOrder' && r.enabled !== false);
     const thresholdCents = this._thresholdCents(shopCfg);
     const evaluation = (data && data.evaluation) || null;
-    // 消耗门槛已取消（D55）；ROI 提示由规则/决策投影，消费方（日志/页面）不重算金额。
+    // 消耗保护与 ROI 提示由规则/决策投影，消费方（日志/页面）不重算金额。
     const spendProtected = decision ? decision.spendProtected === true
       : (evaluation ? evaluation.spendProtected === true : null);
     const pauseEligible = decision ? decision.pauseEligible === true
@@ -1679,7 +1746,7 @@ class Monitor {
       overKnown: over !== null && over !== undefined,
       status,
       reason: reason || null,
-      // 兼容投影：spendFloorCents=0 且 spendProtected=false（无消耗门槛）；pauseEligible=严格超标；roiTooLow=仅提示不自动改 ROI
+      // 按当日全店消耗投影保护状态。
       spendFloorCents: SPEND_FLOOR_CENTS,
       spendProtected,
       pauseEligible,
@@ -2065,7 +2132,7 @@ class Monitor {
       // 成功同店新回读：清除旧错误/旧阻断原因，再写入本轮只读观测。
       this._clearReadFailure(shopCfg.id);
       // 只读观测更新状态；失败/unknown 也不得保留旧动作确认时间去配对新状态
-      this._applyObservedAdState(shopCfg.id, stateRead.state || 'unknown', '只读清单/页面回读');
+      this._applyObservedAdState(shopCfg.id, stateRead.state || 'unknown', '只读清单/页面回读', stateRead.planStatesByView);
       this._commitShopLastData(rt, candidate);
       if (data.ok === false) {
         this._recordShopRead(shopId, false, data.reason);
@@ -2279,7 +2346,7 @@ class Monitor {
       }
     }
     // D24T 等待期间复核：取得资格前重新尝试同店锁，绝不让两个入口同时各持一家店。
-    if (!this._tryAcquireShop(shopId, '登录接管处理中')) {
+    if (!this._tryAcquireShop(shopId, opts?.trigger==='post-publish' ? '发布后复核' : '登录接管处理中')) {
       return { ok: false, status: 'skipped', reason: '该店已有处理在途（并发去重）' };
     }
     const token = { aborted: false, kind: 'pause' };
@@ -2599,7 +2666,13 @@ class Monitor {
    */
   _isTransientReadError(err) {
     if (!err || err.status !== 'blocked') return false;
-    if (err.blocked === 'auth' || err.blocked === 'identity' || err.timeout === true) return false;
+    if (err.blocked === 'auth' || err.timeout === true || err.auth) return false;
+    // 仅缺导航的精确报错可在旧会话关闭后重读；错店、错账户不在此列。
+    if (err.reason === '无法确认广告控制页面的实际店铺身份：页面缺少乘方导航（未在乘方管理页导航上下文）' &&
+        ['identity','inventory','read_failed'].includes(err.blocked)) return true;
+    if (err.blocked === 'identity') return false;
+    if (err.blocked === 'inventory' && ['千川首页未找到唯一可见的乘方导航，未进入计划清单',
+        '乘方导航已变化，未进入计划清单'].includes(err.reason)) return true;
     const reason = String(err.reason || '');
     // 契约硬化（2026-10-22 独立验收）：Cookie 本地故障（解析/结构坏、缺文件/不可读/同步锁）不是
     // 链路抖动，重读同一份坏副本不可能恢复；即使 reason 里混入 net::ERR_* 之类网络词也绝不进链。
@@ -2828,7 +2901,9 @@ class Monitor {
     const p = Promise.resolve()
       .then(() => closeFn())
       .then(() => { settledOk = true; }, (e) => { settledErr = e || new Error('browser.close rejected'); });
-    await Promise.race([p, new Promise((r) => setTimeout(r, waitMs))]);
+    let timer;
+    try { await Promise.race([p, new Promise((r) => { timer = setTimeout(r, waitMs); })]); }
+    finally { clearTimeout(timer); }
     return { closed: settledOk && !settledErr, error: settledErr, promise: p };
   }
 
@@ -2982,7 +3057,6 @@ class Monitor {
     // 与当前观测同源的最新决策；后续只读刷新/新日期/新指标不会沿用旧决策。
     const lastDecision = rt.lastDecision && rt.lastDecision.decision;
     const decisionNoAction = lastDecision === DECISION.EQUAL_NO_ACTION
-      || lastDecision === DECISION.ZERO_ORDER_NO_PAUSE
       || lastDecision === DECISION.SPEND_PROTECTED;
     // 监控未运行时没有后续定时巡查，也就不会安排新的收敛动作；但真实修复在途/unknown
     // 阻塞是硬证据，必须优先保留（见 evidenceBlocksNoRepair）。
@@ -3490,6 +3564,7 @@ class Monitor {
         const counts = { on: 0, off: 0, unknown: 0 };
         planStatesByView[tab] = counts;
         let tabRefreshOk = false;
+        let planListReady = false;
         if (controller.refreshView) {
           let rf;
           markStep(`refresh:${tab}`);
@@ -3513,8 +3588,12 @@ class Monitor {
             return { state: 'unknown', error: { status: 'blocked', reason: `乘方「${tab}」刷新警告：${rf.warning}`, blocked: 'inventory' } };
           }
           tabRefreshOk = rf.refreshed === true;
+          planListReady = tabRefreshOk && rf.planListReady === true;
         }
-        await controller.switchView({ page, tab });
+        if (!planListReady) {
+          await controller.switchView({ page, tab });
+          await controller.preparePlanList?.({ page, tab });
+        }
         let pageNo = 0;
         const seenIds = new Set();
         const seenPages = new Set();
@@ -3758,7 +3837,9 @@ class Monitor {
     // （那会让费比超标暂停多等一次页面读取）；串行门 tryBegin 会用新 actionId 直接
     // 替换旧 unknown 槽，仅真实 in-flight 才拒绝并发。
     const thresholdCents = this._thresholdCents(shopCfg);
-    const decide = (currentAdState) => this._switchOrchestrator.evaluatePeriodic({
+    const decide = (currentAdState) => opts.repairPause && ['on','mixed'].includes(currentAdState)
+      ? {decision:DECISION.SHOULD_PAUSE, zeroClick:false,targetState:'off',action:'pause',reason:'暂停后再次出现开启'}
+      : this._switchOrchestrator.evaluatePeriodic({
       costCents: data.cost.valueCents,
       orders: data.orders.valueCount,
       thresholdCents,
@@ -3766,6 +3847,10 @@ class Monitor {
       identityOk: true,
     });
     const targetState = action === 'enable' ? 'on' : 'off';
+    if(action==='pause' && this._flight && this.config.monitor.chengfang.pauseEnabled===true) {
+      try { opts.fence=this._flight.pause(shopCfg.id); }
+      catch(e) { this._flightError='暂停保护登记异常，禁止开启：'+e.message; }
+    }
     const settled = await this._switchOrchestrator.runSwitchAction({
       shopId: shopCfg.id,
       action,
@@ -3775,6 +3860,10 @@ class Monitor {
       persistBeforeRelease: () => this._saveState(),
       readState: async () => {
         const r = await this._readCurrentAdState(shopCfg);
+        if (!r.globalBusy) {
+          if (r.error) this._applyReadFailure(shopCfg.id, r.error);
+          else this._applyObservedAdState(shopCfg.id, r.state, '动作前清单复核', r.planStatesByView);
+        }
         return r.state;
       },
       decide,
@@ -3788,7 +3877,7 @@ class Monitor {
           if (this._chengfangScopeConfigured()) {
             this._setShopActivity(shopCfg.id, this.realMode ? '关闭广告中（乘方暂停）' : '暂停枚举中（演练，零点击）');
             const r = await this._pollChengfangOver(shopCfg, data, cycleToken, trigger, {
-              mixedConvergePause: opts.mixedConvergePause === true,
+              fence:opts.fence,repairPause:opts.repairPause, mixedConvergePause: opts.mixedConvergePause === true,
             });
             return this._normalizeExecuteResult(r, 'pause');
           }
@@ -3949,14 +4038,54 @@ class Monitor {
         return { ...res, neverSent: true, dryRun: true, triggerLabel, enableSource, reason: reason || res.reason };
       }
       this.schedule.lastWindowBlockReason = null;
-      const batch = await runner.executeChengfangEnableBatch({
-        shopCfg,
-        cycleToken,
-        trigger: { reason: reason || triggerLabel || 'enable' },
-        pageOpener: opener,
-        loginCfg,
-        enableSource,
-      });
+      const day = shanghaiDate(this.nowFn());
+      const last = this.batches[shopCfg.id]?.[day]?.runs?.at(-1);
+      const block = reason => {
+        this._audit({kind:'chengfang-enable',event:'blocked-before-open',shopId:shopCfg.id,enableSource,reason,zeroClick:true});
+        return { outcome:'blocked', neverSent:true, zeroClick:true, reason, enableSource };
+      };
+      const guardState = this._flightStatus(shopCfg.id);
+      const recovering = enableSource==='threshold_recovery' && guardState.confirmed;
+      if (guardState.error || (guardState.held && !recovering) || guardState.pending)
+        return block(guardState.error || (guardState.pending?'旧开启结果未决，禁止重发':'暂停保护中，禁止开启'));
+      if (!recovering && last?.outcome === 'partial' && last.allEnabledConfirmed === undefined) return block('暂停未确认，禁止重新开启');
+      if (enableSource !== 'threshold_recovery' && (last?.allPausedConfirmed || last?.allClosedConfirmed)) {
+        return block('今日已确认暂停，首查不覆盖暂停结果');
+      }
+      // 即使首次检查因登录受阻推迟到下午，也不能跳过当日费用保护。
+      if (cycleToken?.aborted) return block('开启已取消');
+      this._setShopActivity(shopCfg.id, '开启前复核费用和订单');
+      let fresh;
+      try { fresh = await this._getCoordinator(shopCfg).readAndEvaluate(shopCfg); }
+      catch (err) {
+        this._recordShopRead(shopCfg.id, false, err.reason || err.message);
+        return block('开启前未能核实费用和订单');
+      }
+      if (cycleToken?.aborted || !this._isShopActive(shopCfg.id) || day !== shanghaiDate(this.nowFn()) ||
+          !fresh?.ok || fresh.cost?.businessDate !== day || fresh.orders?.businessDate !== day ||
+          fresh.evaluation?.pauseEligible !== false) return block('已达暂停条件或数据不完整，不执行开启');
+      const threshold = this._thresholdCents(shopCfg);
+      if (enableSource === 'threshold_recovery' &&
+          (!Number.isSafeInteger(threshold) || threshold<=0 || !Number.isSafeInteger(fresh.orders.valueCount*threshold) ||
+          fresh.cost.valueCents >= fresh.orders.valueCount * threshold)) {
+        return block('复核费比未低于阈值，不恢复开启');
+      }
+      this._setShopActivity(shopCfg.id, '开启广告中（乘方开启）');
+      let permit, batch;
+      try {
+        permit = this._flight?.permit(shopCfg.id,shopCfg.accountId,day,()=>!cycleToken?.aborted &&
+          this._isShopActive(shopCfg.id) && this._thresholdCents(shopCfg)===threshold && !this._flightError,
+          {source:enableSource,generation:guardState.generation,day,cost:fresh.cost.valueCents,
+            orders:fresh.orders.valueCount,threshold});
+        batch = await runner.executeChengfangEnableBatch({
+          permit, shopCfg, cycleToken, trigger:{reason:reason || triggerLabel || 'enable'},
+          pageOpener:opener, loginCfg, enableSource,
+        });
+      } finally {
+        if (permit && !permit.finish(batch?.executor) && batch?.allEnabledConfirmed) {
+          batch = {...batch,outcome:'partial',allEnabledConfirmed:false,reason:'在途开启未获完整终态，禁止重发'};
+        }
+      }
       // 落库唯一入口在调用方 _commitExecutedBatch（此处不写 actions/batch，避免双写）
       return { ...batch, triggerLabel, enableSource };
     } catch (e) {
@@ -4081,7 +4210,7 @@ class Monitor {
       }
       const currentAdState = stateRead.state;
       this._clearReadFailure(shopCfg.id);
-      this._applyObservedAdState(shopCfg.id, currentAdState, '只读清单/页面回读');
+      this._applyObservedAdState(shopCfg.id, currentAdState, '只读清单/页面回读', stateRead.planStatesByView);
       // 竞态修正：余额终态已写入 candidate，此刻一次性原子提交为本轮可见读数。
       this._commitShopLastData(rt, candidate);
       this._recordShopRead(shopCfg.id, true);
@@ -4093,7 +4222,7 @@ class Monitor {
         currentAdState,
         identityOk: true,
       });
-      // 同店同日有效判定 → 页面/日志的 ROI 提示投影（不由 UI 重算；消耗门槛已取消）
+      // 同店同日有效判定 → 页面/日志的 ROI 提示投影（不由 UI 重算）
       rt.lastData.spendFloorCents = SPEND_FLOOR_CENTS;
       rt.lastData.spendProtected = decision.spendProtected === true;
       rt.lastData.pauseEligible = decision.pauseEligible === true;
@@ -4112,7 +4241,6 @@ class Monitor {
       // 只有「合法零动作 + 本轮读取无错误 + 无真实修复在途/unknown 阻塞」才是未安排收敛；
       // 真实 unknown 阻塞或修复在途按证据保留（rejudging/retrying），仍如实 pending。
       const legalNoAction = decision.decision === DECISION.EQUAL_NO_ACTION
-        || decision.decision === DECISION.ZERO_ORDER_NO_PAUSE
         || decision.decision === DECISION.SPEND_PROTECTED;
       const mixedViewEarly = currentAdState === 'mixed'
         ? this._mixedReconcileView(shopCfg.id, { noRepairScheduled: legalNoAction, cycleActive: true })
@@ -4132,6 +4260,24 @@ class Monitor {
         currentAdState,
       });
 
+      const flight = this._flightStatus(shopCfg.id);
+      const below = data.cost.valueCents < data.orders.valueCount * thresholdCents;
+      const canRecover = below && !flight.pending && flight.confirmed && trigger!=='late-enable';
+      if (!canRecover && flight.day && (flight.conflict || (flight.held && flight.confirmed && !flight.pending)) &&
+          ['on','mixed'].includes(currentAdState) && this.realMode && this._chengfangScopeConfigured()) {
+        this._audit({kind:'late-enable',shopId:shopCfg.id,event:'reopened',currentAdState});
+        return this._runShopSwitchAction(shopCfg,'pause',data,cycleToken,trigger,{repairPause:true});
+      }
+      if (!canRecover && flight.day && currentAdState==='off' && (flight.held || flight.conflict)) {
+        // The normal poll already verified both complete inventories and every page.
+        if(!flight.confirmed && stateRead.identity?.ok && Array.isArray(stateRead.rows) &&
+          stateRead.rows.length && stateRead.rows.every(row=>row.switchChecked===false))
+          this._flight.confirmPause(shopCfg.id,flight.generation);
+        return {status:'ok',decision:DECISION.ALREADY_OFF,currentAdState,zeroClick:true,
+          over:data.evaluation.over,reason:'全量清单已暂停'};
+      }
+      if (trigger==='late-enable' && decision.decision!==DECISION.SHOULD_PAUSE)
+        return {status:'ok',currentAdState,zeroClick:true};
       // 6) 决策分流：should_* 进入动作；超标 + already_off 走暂停只读盘点（nothing_to_close）
       // 首查安全门禁（2026-11-08 S2 收窄）：只拦 threshold recovery enable——
       // 费比导致的暂停不能被首查再次强制打开；SHOULD_PAUSE 与超标 already_off 盘点
@@ -4152,7 +4298,7 @@ class Monitor {
           mixedConvergePause: decision.reconcileBasis === 'equal_mixed_unified_pause',
         });
       }
-      if (decision.decision === DECISION.ALREADY_OFF && data.evaluation.over === true) {
+      if (decision.decision === DECISION.ALREADY_OFF && decision.pauseEligible === true) {
         return this._runShopSwitchAction(shopCfg, 'pause', data, cycleToken, trigger, { allowAlreadyOffPause: true });
       }
       if (decision.decision === DECISION.SHOULD_ENABLE) {
@@ -4328,6 +4474,10 @@ class Monitor {
       loginCfg,
       // equal + mixed「统一暂停」：由串行门前的本轮完整回读 + 新鲜重判给出，runner 仍独立复核恰等于阈值
       mixedConvergePause: opts.mixedConvergePause === true,
+      repairPause: opts.repairPause && !!opts.fence && (() => {
+        const state=this._flightStatus(shopCfg.id);
+        return state.generation===opts.fence && (state.day===data.cost.businessDate || state.conflict);
+      }),
     });
     if (batch.outcome === 'blocked_window') {
       this.schedule.lastWindowBlockReason = batch.reason;
@@ -4350,6 +4500,10 @@ class Monitor {
     }
     // cancelled / nothing_to_pause / all_paused_confirmed / partial → 记录批次
     // 第 4 项：显式声明动作类型，下游禁止从 outcome 推断
+    if (batch.allPausedConfirmed && opts.fence) {
+      try { this._flight.confirmPause(shopCfg.id,opts.fence); }
+      catch(e) { this._flightError='暂停回读登记异常，禁止开启：'+e.message; }
+    }
     batch.actionType = batch.actionType || 'pause';
     this._recordBatch(shopCfg.id, batch);
     this._memPush(this.actions, { shopId: shopCfg.id, ...this._summarizeBatch(batch) }, undefined, 'batch');
@@ -4493,11 +4647,23 @@ class Monitor {
     // 缺口 B（2026-10-19）：开启相位的回读失败必须进入 API 页面详情（lastReadError/lastError）；
     // 本轮读取成功则清除上一轮遗留的旧错误，不把临时错误写成登录失效（_applyReadFailure 按具体分类）。
     if (stateRead0.error) this._applyReadFailure(shopCfg.id, stateRead0.error);
-    else this._clearReadFailure(shopCfg.id);
+    else {
+      this._clearReadFailure(shopCfg.id);
+      this._applyObservedAdState(shopCfg.id, currentAdState, '首查只读清单', stateRead0.planStatesByView);
+      if (stateRead0.balance && Number.isSafeInteger(stateRead0.balance.balanceCents)) {
+        rt.displayBalance = { balanceAt: stateRead0.balance.balanceAt, balanceCents: stateRead0.balance.balanceCents };
+      }
+    }
     // unknown 槽位核验释放（2026-09-29 第 6 阶段）：每日开启相位复用**同一份**本轮回读做核验
     // （不重开页面、零额外点击）。释放条件要求回读状态=旧动作目标态，因此释放成功时
     // currentAdState 即目标态，后续决策自然进入正常路径（如 pause 槽位被全量 off 释放 →
     // off → should_enable 正常执行）；释放不成功则槽位继续阻断（runSwitchAction 由串行门拒绝）。
+    const flight = this._flightStatus(shopCfg.id);
+    if (flight.pending || flight.error) {
+      const reason = flight.error || '存在未决开启记录，禁止凭单次回读解除';
+      this._setEnablePhase(shopCfg.id,today,'unknown',{phase:'precheck',blocked:'enable_flight',reason});
+      return {status:'blocked',blocked:'enable_flight',zeroClick:true,reason};
+    }
     const unknownResolve = await this._tryResolveUnknownSlotWithFreshRead(shopCfg, stateRead0);
     // 旧 enable 以「目标未达成」结案后，登记待关联信息，供本轮新建 enable 完成后写 old→new 审计。
     // 非本情形一律清除，避免跨轮/跨入口的过期 pending 被误关联到新动作。
@@ -4599,6 +4765,11 @@ class Monitor {
       // rec=null → 本轮不交接（非 mixed/无槽/已停止）：照常进入串行门（旧 unknown 会拒绝并发，
       // 相位记 unknown 有界重试）；rec!=null → 按 mixed 恢复结果如实落账。
       if (rec) return this._finalizeEnablePhaseAfterMixedReconcile(shopCfg, today, firstCheckTime, rec);
+      if (this._switchOrchestrator.hasUnknownBlock(shopCfg.id)) {
+        const reason = '旧动作结果未确认，本轮首查禁止覆盖在途记录';
+        this._setEnablePhase(shopCfg.id, today, 'unknown', {phase:'execute',blocked:'serial_gate',reason});
+        return {status:'blocked',blocked:'serial_gate',zeroClick:true,reason};
+      }
     }
 
     // 第 3 项：执行前记录 in_progress（区分"执行中"），成功/失败/未知分别落状态。
@@ -4639,6 +4810,7 @@ class Monitor {
         } else {
           enableReadError = null;
           this._clearReadFailure(shopCfg.id);
+          this._applyObservedAdState(shopCfg.id, r.state, '开启前清单复核', r.planStatesByView);
         }
         return r.state;
       },
@@ -4918,7 +5090,11 @@ class Monitor {
       orders: data.orders.valueCount,
       source: data.cost.source,
       fetchedAt: data.cost.fetchedAt,
-      pageUpdatedAt: data.cost.pageUpdatedAt || data.orders.pageUpdatedAt || null,
+      ordersFetchedAt: data.orders.fetchedAt,
+      ordersSource: data.orders.source,
+      costUpdatedAt: data.cost.pageUpdatedAt || null,
+      ordersUpdatedAt: data.orders.pageUpdatedAt || null,
+      pageUpdatedAt: data.cost.pageUpdatedAt || null,
       perOrderText: perOrderDisplayText(data.cost.valueCents, data.orders.valueCount),
       over: data.evaluation.over,
     };
@@ -5042,6 +5218,7 @@ class Monitor {
     // 当前状态已由动作确认建立 → 旧只读观测时间不得再作为本状态的展示时间
     rt.adStateObservedAt = null;
     rt.adStateObserveEvidence = null;
+    rt.planStatesByView = null;
     rt.adStateEvidenceKind = 'action_confirm';
   }
 
@@ -5052,7 +5229,7 @@ class Monitor {
    *   避免页面出现「新状态 + 旧确认时间」；
    * - unknown/失败同样只记观测，不得伪称动作确认。
    */
-  _applyObservedAdState(shopId, state, evidence) {
+  _applyObservedAdState(shopId, state, evidence, counts) {
     const rt = this._runtime(shopId);
     const next = state || 'unknown';
     rt.lastAdState = next;
@@ -5061,6 +5238,7 @@ class Monitor {
     // 当前状态由本轮只读证据建立 → 旧动作确认时间不得配对本状态
     rt.adStateConfirmedAt = null;
     rt.adStateConfirmEvidence = null;
+    rt.planStatesByView = counts || null;
     rt.adStateEvidenceKind = 'read_only';
     // 新鲜只读观测使旧决策失效：旧决策可能来自上一轮指标/日期或上一个动作，不能继续
     // 用于 mixed 收敛视图的"未安排收敛"判断；需要由本轮（或下一轮）重新给出决策。
@@ -5095,6 +5273,11 @@ class Monitor {
   getStatus() {
     const nowMs = this.nowFn();
     const today = shanghaiDate(nowMs);
+    const views = new Map();
+    const viewFor = (s, rt) => {
+      if (!views.has(s.id)) views.set(s.id, displayReadings.project(rt, nowMs, this.config.schedule.intervalMinutes || 30));
+      return views.get(s.id);
+    };
     const shops = (this.config.shops || []).map((s) => {
       const rt = (this._runtimeMap && this._runtimeMap.get(s.id)) || {};
       const cookieInfo = this._cookieInfoProjection(s);
@@ -5110,7 +5293,7 @@ class Monitor {
       const enableRec = this.getEnablePhaseRecord(s.id, today);
       const thresholdCents = this._thresholdCents(s);
       // 同店同日有效投影：跨日/上一日数据不得把 ROI 提示带进今天。
-      const todayData = rt.lastData || null;
+      const todayData = viewFor(s, rt).data;
       const todaySameDay = !!(todayData && todayData.businessDate === today);
       return {
         id: s.id,
@@ -5131,10 +5314,10 @@ class Monitor {
         // 读取失败结构化状态（完整原因 + 分类：retrying/read_failed/auth/timeout）。
         // 只用于如实展示与重试/扫码判定，绝不被当作 on/off 或成功证据。
         lastReadError: rt.lastReadError || null,
-        today: rt.lastData || null,
+        today: todayData,
         dataRefreshing: rt.dataRefreshing === true,
-        lastDataAt: rt.lastDataAt || (rt.lastData && rt.lastData.fetchedAt) || null,
-        // 兼容门槛字段（无消耗门槛，恒 0/false）：只展示同店同日有效投影，不把 null 当 0 重算
+        lastDataAt: todayData ? viewFor(s, rt).fields.ratioAsOf || rt.lastDataAt : null,
+        // 当日消耗保护：只展示同店同日有效投影，不把 null 当 0 重算
         spendFloorCents: SPEND_FLOOR_CENTS,
         spendProtected: todaySameDay ? todayData.spendProtected === true : null,
         pauseEligible: todaySameDay ? todayData.pauseEligible === true : false,
@@ -5156,6 +5339,9 @@ class Monitor {
       };
     });
       return {
+        snapshotAt: new Date(nowMs).toISOString(),
+        snapshotEpoch: performance.timeOrigin,
+        snapshotSequence: (this._snapshotSequence = (this._snapshotSequence || 0) + 1),
         mode: this.modeLabel,
         realMode: this.realMode,
         ready: this.cfgResult.ready,
@@ -5209,13 +5395,17 @@ class Monitor {
       // 紧凑多店铺行（主控制页直接消费；不含 Cookie/令牌/密钥）
       shopRows: (this.config.shops || []).filter((s) => s && s.deleted !== true).map((s) => {
         const rt = (this._runtimeMap && this._runtimeMap.get(s.id)) || {};
-        const t = rt.lastData || null;
+        const { data: t, fields } = viewFor(s, rt);
         const mr = this._mixedReconcileView(s.id);
+        const at = Date.parse(rt.displayBalance?.balanceAt);
+        const newerBalance = Number.isFinite(at) && at <= nowMs && shanghaiDate(at) === today &&
+          (!t?.balanceAt || at > Date.parse(t.balanceAt));
         return {
           id: s.id,
           name: s.name || s.id,
           displayName: s.displayName || s.name || s.id,
           adState: rt.lastAdState || 'unknown',
+          planStatesByView: rt.planStatesByView || null,
           adStateConfirmedAt: rt.adStateConfirmedAt || null,
           adStateObservedAt: rt.adStateObservedAt || null,
           adStateEvidenceKind: rt.adStateEvidenceKind || null,
@@ -5226,7 +5416,9 @@ class Monitor {
             mixedIsCompletion: false,
             unknownBlock: mr.unknownBlock,
           },
-          lastDataAt: rt.lastDataAt || (t && t.fetchedAt) || null,
+          ...fields,
+          costPreview: displayReadings.preview(rt.costPreview, fields, nowMs),
+          enableFlight:this._flightStatus(s.id),
           readHistory: this._shopReadHistory.get(s.id) || null,
           costCents: t && t.costCents != null ? t.costCents : null,
           costText: t ? t.costText : null,
@@ -5237,6 +5429,8 @@ class Monitor {
           // 余额终态（2026-10-31 竞态修正）：ok/error/missing/skipped + 非 ok 具体原因
           balanceStatus: (t && t.balanceStatus) || null,
           balanceReason: (t && t.balanceStatus && t.balanceStatus !== 'ok') ? t.balanceReason || null : null,
+          ...(newerBalance ? { ...rt.displayBalance, balanceStatus:'ok', balanceReason:null,
+            balanceExpired:nowMs - at >= (this.config.schedule.intervalMinutes || 30) * 60000 } : {}),
           // 本轮刷新在途（candidate 未提交）：界面可显示"刷新中"，而非把陈旧读数当新读数
           refreshing: rt.dataRefreshing === true || (t && t.refreshing === true),
           thresholdCents: this._thresholdCents(s),
@@ -5245,7 +5439,7 @@ class Monitor {
           plansPerShopPerDay: resolveEffectivePlansPerShop(s, DEFAULT_PLANS_PER_SHOP),
           plansPerShopPerDaySaved: Object.prototype.hasOwnProperty.call(s, 'plansPerShopPerDay') ? s.plansPerShopPerDay : null,
           over: t ? t.over === true : null,
-          // 同店同日 ROI 提示投影（t.businessDate 必须等于今日；消耗门槛已取消）
+          // 同店同日 ROI 提示投影（t.businessDate 必须等于今日）
           spendFloorCents: SPEND_FLOOR_CENTS,
           spendProtected: (t && t.businessDate === today) ? t.spendProtected === true : null,
           pauseEligible: (t && t.businessDate === today) ? t.pauseEligible === true : false,

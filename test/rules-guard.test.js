@@ -32,24 +32,19 @@ test('规则边界：禁止四舍五入每单成本（0.99 元/单不得因舍�
   assert.strictEqual(r.over, false);
 });
 
-test('规则 C：0 单一律不暂停（正费用 / 0 费用均 over=false、pauseEligible=false）', () => {
-  // 规则 C（2026-11-01）：0 单只观察/告警，绝不因 costCents>0 判超标或进入暂停资格。
-  const zeroOrders = evaluateWholeShopCostPerOrder({ costCents: 5000, orders: 0, thresholdCents: 100 });
-  assert.strictEqual(zeroOrders.over, false, '规则 C：0 单不再与正单同一公式，costCents>0 也不 over');
-  assert.strictEqual(zeroOrders.pauseEligible, false, '0 单无暂停资格');
-  assert.strictEqual(zeroOrders.roiTooLow, false);
-  assert.strictEqual(zeroOrders.spendProtected, false, '无消耗门槛（D55）：spendProtected 恒 false');
-  assert.strictEqual(zeroOrders.spendFloorCents, 0);
-  assert.strictEqual(zeroOrders.expectedCents, 0, 'expectedCents 仍为 0，仅供展示');
-  assert.strictEqual(zeroOrders.blocked, undefined, '0 单是合法观测，不是数据异常');
-  // 0 单 + 0 费用：同样不暂停。
-  const zeroCostZeroOrders = evaluateWholeShopCostPerOrder({ costCents: 0, orders: 0, thresholdCents: 100 });
-  assert.strictEqual(zeroCostZeroOrders.over, false);
-  assert.strictEqual(zeroCostZeroOrders.pauseEligible, false);
-  assert.strictEqual(zeroCostZeroOrders.blocked, undefined);
+test('确认 0 单时，达到 20 元即可暂停', () => {
+  for (const costCents of [0, 1, 1999, 2000, 2001, 5000]) {
+    const r = evaluateWholeShopCostPerOrder({ costCents, orders: 0, thresholdCents: 200 });
+    assert.strictEqual(r.expectedCents, 0);
+    assert.strictEqual(r.over, costCents > 0);
+    assert.strictEqual(r.spendProtected, costCents < 2000);
+    assert.strictEqual(r.pauseEligible, costCents >= 2000);
+    assert.strictEqual(r.roiTooLow, r.pauseEligible);
+    assert.match(r.reason, /0 单/);
+  }
 });
 
-test('规则 C：orders>=1 仍用严格大于公式（超标 over=true；恰好相等 / 0 费用 over=false）', () => {
+test('orders>=1 仍用严格大于公式（超标 over=true；恰好相等 / 0 费用 over=false）', () => {
   // 费用为 0（orders>=1）永不触发。
   const zeroCost = evaluateWholeShopCostPerOrder({ costCents: 0, orders: 50, thresholdCents: 100 });
   assert.strictEqual(zeroCost.over, false);
@@ -58,7 +53,7 @@ test('规则 C：orders>=1 仍用严格大于公式（超标 over=true；恰好�
   const equal = evaluateWholeShopCostPerOrder({ costCents: 10000, orders: 100, thresholdCents: 100 });
   assert.strictEqual(equal.over, false, '10000 分 == 100×100：恰好相等不暂停');
   assert.strictEqual(equal.pauseEligible, false);
-  // 严格超标仍暂停（无消耗门槛）。
+  // 达到门槛且严格超标。
   const over = evaluateWholeShopCostPerOrder({ costCents: 10001, orders: 100, thresholdCents: 100 });
   assert.strictEqual(over.over, true, '10001 分 > 100×100=10000 分：严格超标');
   assert.strictEqual(over.pauseEligible, true);
@@ -320,4 +315,30 @@ test('配置校验：非法数值必须进 pending 禁止启动', () => {
   assert.ok(intInRange('30', 1, 1440, 'x'));
   assert.ok(intInRange(1441, 1, 1440, 'x'));
   assert.strictEqual(intInRange(30, 1, 1440, 'x'), null);
+});
+
+test('消耗保护不改变超标事实，执行前重读不足 20 元必须取消暂停', async () => {
+  const { ChengfangRunner } = require('../src/engine/chengfang-runner');
+  const evaluate = costCents => evaluateWholeShopCostPerOrder({costCents, orders: 1, thresholdCents: 200});
+  assert.strictEqual(evaluate(2000).pauseEligible, true);
+  const evaluation = evaluate(1999);
+  assert.strictEqual(evaluation.over, true);
+  assert.strictEqual(evaluation.pauseEligible, false);
+  const runner = new ChengfangRunner({
+    coordinator: { readAndEvaluate: async () => ({
+      ok: true, cost: {valueCents: 1999}, orders: {valueCount: 1}, evaluation,
+    }) },
+    config: {
+      execution: {realMode: true, dryRun: false},
+      monitor: {chengfang: {scope: ['全店托管', '商品自选'], pauseEnabled: true}},
+    },
+    audit: () => {},
+  });
+  let opened = false;
+  const result = await runner.executeChengfangBatch({
+    shopCfg: {id: 'test'}, pageOpener: async () => { opened = true; },
+  });
+  assert.strictEqual(result.outcome, 'cancelled');
+  assert.match(result.reason, /20 元/);
+  assert.strictEqual(opened, false);
 });

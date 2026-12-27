@@ -157,7 +157,7 @@ test('重试安全：未完成店已有同日 +5 分钟 retryAt 时，提前唤�
   await stopLoop(m, clock, promise);
 });
 
-test('e/f：回读 unknown、费用超阈值与 0 单规则 C 均不会给出开启动作', () => {
+test('e/f：回读 unknown、费用超阈值与 0 单 均不会给出开启动作', () => {
   const base = { costCents: 5000, orders: 100, thresholdCents: 100, currentAdState: 'off', identityOk: true };
   const unknown = decideAdSwitchAction({ ...base, currentAdState: 'unknown' });
   assert.equal(unknown.decision, DECISION.UNKNOWN_BLOCKED);
@@ -166,9 +166,9 @@ test('e/f：回读 unknown、费用超阈值与 0 单规则 C 均不会给出开
   assert.equal(over.decision, DECISION.SHOULD_PAUSE);
   assert.notEqual(over.action, 'enable');
   const zero = decideAdSwitchAction({ ...base, orders: 0, currentAdState: 'mixed' });
-  assert.equal(zero.decision, DECISION.ZERO_ORDER_NO_PAUSE);
-  assert.equal(zero.action, null);
-  assert.equal(zero.zeroClick, true);
+  assert.equal(zero.decision, DECISION.SHOULD_PAUSE);
+  assert.equal(zero.action, 'pause');
+  assert.equal(zero.zeroClick, false);
 });
 
 test('g/h：mixed+window_blocked 连续三轮仅一次 audit/notify；第4轮不重复，删除会清 streak', async () => {

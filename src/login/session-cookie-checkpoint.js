@@ -239,7 +239,8 @@ function probeDoudianShopIdentityInPage() {
     }
   } catch (_) { /* 登录负证据探测失败不构成放行依据，仅不置位 */ }
   const texts = [];
-  const leaves = doc.querySelectorAll('[class*="index_userName"]');
+  const leaves = [...doc.querySelectorAll('[class*="index_userName"]'),
+    ...doc.querySelectorAll('[class^="userName-"], [class*=" userName-"]')];
   for (let i = 0; i < leaves.length; i += 1) {
     const el = leaves[i];
     if (!visible(el)) continue;
@@ -398,7 +399,7 @@ function createCheckpointCandidateVerifier(p = {}) {
         settleNowFn: p.nowFn,
         settleSleep: sleepFn,
       };
-      const settled = await waitForDoudianHomepageSettled(page, settleOpts);
+      const settled = await waitForDoudianHomepageSettled(page, { ...settleOpts, expectedShopNames: expectedNames });
       const pacing = settlePacing(settleOpts);
       const identityMs = sanitizePositiveMs(p.maxWaitMs, DEFAULT_VERIFY_IDENTITY_WAIT_MS);
       // 已落在任一受信任身份页（首页收敛成功，或直接落在账户中心等受支持路径）才给

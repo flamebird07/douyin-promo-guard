@@ -269,7 +269,7 @@ test('T16-1 capability gate：orchestrator 无 settleUnknownEnableTargetNotAchie
   const fake = makeFake({ shopId: 'shop-a', views: OFF_VIEWS });
   const monitor = buildMonitor({ dataDir, openerFn: fake.opener });
   const orch = monitor._switchOrchestrator;
-  delete orch.settleUnknownEnableTargetNotAchieved; // 模拟能力缺失（当前 orchestrator 即未实现）
+  orch.settleUnknownEnableTargetNotAchieved = undefined; // 显式模拟缺失
   assert.equal(orch.hasUnknownBlock('shop-a'), true);
   let resolvedViaReadback = false;
   const orig = orch.resolveUnknownWithReadback.bind(orch);
@@ -305,7 +305,7 @@ test('T16-2 capability gate：能力缺失时 identity false / rows 缺失 / mix
       };
     }
     const monitor = buildMonitor({ dataDir, openerFn });
-    delete monitor._switchOrchestrator.settleUnknownEnableTargetNotAchieved;
+    monitor._switchOrchestrator.settleUnknownEnableTargetNotAchieved = undefined;
     const r = await monitor._tryResolveUnknownSlotWithFreshRead({ id: 'shop-a', name: 'shop-a' });
     assert.ok(r && r.resolved === false, `${c.label} 应保持阻断，实际 ${JSON.stringify(r)}`);
     assert.equal(monitor._switchOrchestrator.hasUnknownBlock('shop-a'), true, `${c.label} 槽位须保持 unknown`);
@@ -317,7 +317,7 @@ test('T16-2 capability gate：能力缺失时 identity false / rows 缺失 / mix
     const dataDir = makeTempDir('stage16-');
     seedSlot(dataDir, 'shop-a', 'pause', SLOT_ACTION_ID);
     const monitor = buildMonitor({ dataDir, openerFn: async () => { throw new Error('不应开浏览器'); }, readAdState: async () => ({ state: 'off' }) });
-    delete monitor._switchOrchestrator.settleUnknownEnableTargetNotAchieved;
+    monitor._switchOrchestrator.settleUnknownEnableTargetNotAchieved = undefined;
     const r = await monitor._tryResolveUnknownSlotWithFreshRead({ id: 'shop-a', name: 'shop-a' });
     assert.ok(r && r.resolved === false && /rows 缺失/.test(r.reason), JSON.stringify(r));
     assert.equal(monitor._switchOrchestrator.hasUnknownBlock('shop-a'), true);
@@ -330,7 +330,7 @@ test('T16-3 fail-closed：旧 enable unknown + 全量 off 且专用能力缺失 
   seedSlot(dataDir, 'shop-a', 'enable', 'act_enable_old');
   const fake = makeFake({ shopId: 'shop-a', views: OFF_VIEWS });
   const monitor = buildMonitor({ dataDir, openerFn: fake.opener });
-  delete monitor._switchOrchestrator.settleUnknownEnableTargetNotAchieved;
+  monitor._switchOrchestrator.settleUnknownEnableTargetNotAchieved = undefined;
   let r = null;
   let threw = null;
   try { r = await monitor._tryResolveUnknownSlotWithFreshRead({ id: 'shop-a', name: 'shop-a' }); } catch (e) { threw = e; }
@@ -347,7 +347,7 @@ test('T16-4 精确匹配：actionId 不匹配的释放尝试被拒，槽位保�
   seedSlot(dataDir, 'shop-a', 'pause', SLOT_ACTION_ID);
   const fake = makeFake({ shopId: 'shop-a', views: OFF_VIEWS });
   const monitor = buildMonitor({ dataDir, openerFn: fake.opener });
-  delete monitor._switchOrchestrator.settleUnknownEnableTargetNotAchieved;
+  monitor._switchOrchestrator.settleUnknownEnableTargetNotAchieved = undefined;
   const orch = monitor._switchOrchestrator;
   // 直接以错误 actionId 调用释放入口：必须被 shopId+actionId 精确匹配拒绝
   const bad = orch.resolveUnknownWithReadback('shop-a', 'act_other_999', { confirmed: true, note: 'x', persist: () => monitor._saveState() });
@@ -365,7 +365,7 @@ test('T16-5 持久化失败（能力缺失场景下）：pause 释放回滚、�
   seedSlot(dataDir, 'shop-a', 'pause', SLOT_ACTION_ID);
   const fake = makeFake({ shopId: 'shop-a', views: OFF_VIEWS });
   const monitor = buildMonitor({ dataDir, openerFn: fake.opener });
-  delete monitor._switchOrchestrator.settleUnknownEnableTargetNotAchieved;
+  monitor._switchOrchestrator.settleUnknownEnableTargetNotAchieved = undefined;
   monitor._saveState = () => ({ ok: false, reason: '模拟持久化失败' });
   const r = await monitor._tryResolveUnknownSlotWithFreshRead({ id: 'shop-a', name: 'shop-a' });
   assert.ok(r && r.resolved === false, JSON.stringify(r));
@@ -373,4 +373,23 @@ test('T16-5 持久化失败（能力缺失场景下）：pause 释放回滚、�
   assert.ok(slot && slot.unknown === true && slot.settled !== true, `须回滚 unknown，实际 ${JSON.stringify(slot)}`);
   assert.equal(monitor._switchOrchestrator.hasUnknownBlock('shop-a'), true);
   monitor.stop();
+});
+
+test('已核验全量暂停时原开启以未达成结案，保存失败、身份缺失、混合态时不释放',async()=>{
+  const dir=makeTempDir('enable-unmet-');
+  seedSlot(dir,'shop-a','enable','old-id');
+  const fake=makeFake({shopId:'shop-a',views:OFF_VIEWS});
+  const m=buildMonitor({dataDir:dir,openerFn:fake.opener});
+  const orch=m._switchOrchestrator;
+  const evidence={listComplete:true,identityOk:true,allRowsOff:true,rowCount:96,freshState:'off'};
+  for(const patch of [{rowCount:0},{identityOk:false},{listComplete:false},{freshState:'mixed'},{allRowsOff:false}]) {
+    assert.equal(orch.settleUnknownEnableTargetNotAchieved('shop-a','old-id',{evidence:{...evidence,...patch}}).ok,false);
+  }
+  assert.equal(orch.settleUnknownEnableTargetNotAchieved('shop-a','old-id',{evidence,persist:()=>({ok:false})}).persistFailed,true);
+  assert(orch.hasUnknownBlock('shop-a'));
+  const result=await m._tryResolveUnknownSlotWithFreshRead({id:'shop-a',name:'shop-a'});
+  assert.equal(result.resolvedAs,'enable_target_not_achieved',JSON.stringify(result));
+  assert.equal(orch.hasUnknownBlock('shop-a'),false);
+  assert.equal(fake.calls.click,0);
+  m.stop();
 });

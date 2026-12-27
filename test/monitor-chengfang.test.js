@@ -247,10 +247,11 @@ test('S2 主链路：00:01 首查未完成 + 严格超标 + 广告在投 → 照
   assert.strictEqual(track.sessions, 1, '暂停执行打开乘方页');
 });
 
-test('S2 主链路：00:01 首查未完成 + 0 单 → 不暂停（零单保护不被 S2 放宽）', async (t) => {
+test('S2 主链路：00:01 首查未完成 + 0 单且低于 20 元 → 不暂停', async (t) => {
   const clock = makeClock(shanghaiMs('2026-09-12', '00:01'));
   const { monitor, track } = await setupChengfangMonitor(t, {
     clock,
+    costCents: 1999,
     orders: 0,
     monitorChengfang: { pauseEnabled: true, enableEnabled: true, enableSchedulerEnabled: true },
     fixture: { plans: { '全店托管': [TUOGUAN_PLAN], '商品自选': ZIXUAN_PLANS(3) } },
@@ -712,9 +713,11 @@ test('自动开启调度：07:00 前（06:00）启动 → 等待开启窗口，�
     monitorChengfang: { pauseEnabled: true, enableEnabled: true, enableSchedulerEnabled: true },
     fixture: { plans: { '全店托管': [TUOGUAN_CLOSED], '商品自选': ZIXUAN_CLOSED(3) } },
   });
-  await startLoopAndSettle(monitor, clock);
-  assert.strictEqual(monitor.schedule.phase, 'waiting_window', '等待开启窗口');
-  assert.strictEqual(clock.pending(), 1, '循环挂起等待 07:00');
+  monitor.config.monitor.chengfang.firstCheckMinuteOfDay=420;
+  monitor.startEnableScheduler();
+  await waitFor(()=>clock.pending()===1);
+  assert.equal(monitor._enableSchedule.phase,'waiting_window');
+  assert.equal(Date.parse(monitor._enableSchedule.nextRunAt),shanghaiMs('2026-09-12','07:00'));
   assert.strictEqual(track.sessions, 0, '未到开启窗口不打开乘方页');
   assert.strictEqual(monitor.triggers.length, 0);
   assert.strictEqual(monitor.actions.length, 0);
@@ -782,18 +785,14 @@ test('自动开启调度：跨日重置（2026-09-21 新语义）→ 未暂停�
     monitorChengfang: { pauseEnabled: true, enableEnabled: true, enableSchedulerEnabled: true },
     fixture: { plans: { '全店托管': [TUOGUAN_CLOSED], '商品自选': ZIXUAN_CLOSED(3) } },
   });
-  await startLoopAndSettle(monitor, clock);
+  monitor.startEnableScheduler();
   await waitFor(() => !!monitor.batches['shop-001'] && !!monitor.batches['shop-001']['2026-09-12'], 20000, '第一天开启批次落库（含真实开启+落地轮询耗时）');
   assert.strictEqual(track.sessions, 1);
   assert.ok(monitor.adBelief['shop-001'] && monitor.adBelief['shop-001'].on === true, '开启确认后 belief=on');
   // 释放到 08:00 → 暂停巡查（不超标，零会话）→ 挂起 30 分钟间隔
+  await waitFor(()=>clock.pending()===1);
+  clock.advance(shanghaiMs('2026-09-13','00:05')-clock.now()-300000);
   clock.releaseOne();
-  await waitFor(() => clock.pending() >= 1, 5000, '08:00 后挂起');
-  assert.strictEqual(track.sessions, 1, '08:00 暂停巡查不打开页面（费用恰好不超标）');
-  // 直接推进虚拟时钟到次日 07:00 后，释放当前 30 分钟门 → 次日 07:30（仍在开启窗口）
-  clock.advance(23 * 3600 * 1000);
-  clock.releaseOne();
-  // 新语义：昨日开启确认后无暂停记录 → 次日跳过整个开启进程（零会话），相位=success 且注明跳过
   await waitFor(() => (monitor.getEnablePhaseRecord('shop-001', '2026-09-13') || {}).status === 'success', 20000, '次日相位完成');
   const rec13 = monitor.getEnablePhaseRecord('shop-001', '2026-09-13');
   assert.match(rec13.reason || '', /跳过开启进程|already_on/, '次日必须跳过：' + (rec13.reason || ''));
@@ -804,17 +803,11 @@ test('自动开启调度：跨日重置（2026-09-21 新语义）→ 未暂停�
   // 决策只认本轮回读（adBelief 仅审计）：把 live 行翻到关闭侧。
   // 停值守循环并启动独立每日开启调度器接管窗口（此前窗口由值守循环内分支驱动；
   // 快进时两循环并发会争同一店的 _shopProcessing 锁把开启挤到下一天，那是时钟快进伪影）。
-  monitor.stop();
-  const sched = await monitor.startEnableScheduler({ reason: 'test' });
-  assert.strictEqual(sched.ok, true, sched.reason || '独立调度器启动失败');
   monitor.adBelief['shop-001'] = { on: false, at: new Date(clock.nowFn()).toISOString(), evidence: '暂停批次回读确认全部已暂停' };
   hLive.setRows(hLive.rows.map((r) => ({ ...r, switchChecked: false })));
-  for (let round = 0; round < 10 && !monitor.batches['shop-001']['2026-09-14']; round += 1) {
-    // 相位可能正在真实执行（真计时器数秒）：等门超时不视为失败，回头再查批次
-    try { await waitFor(() => clock.pending() >= 1, 15000); } catch (_) { /* 执行中，继续查批次 */ }
-    if (clock.pending() > 0) clock.releaseAll();
-    await new Promise((r) => setTimeout(r, 300));
-  }
+  await waitFor(()=>clock.pending()===1);
+  clock.advance(shanghaiMs('2026-09-14','00:05')-clock.now()-300000);
+  clock.releaseOne();
   await waitFor(() => !!monitor.batches['shop-001'] && !!monitor.batches['shop-001']['2026-09-14'], 30000, '暂停后的次日开启批次落库');
   assert.strictEqual(track.sessions, 2, '暂停过的次日必须再次执行开启进程');
   assert.strictEqual(lastRunOutcome(monitor, 'shop-001', '2026-09-14'), 'all_enabled_confirmed');
@@ -841,9 +834,9 @@ test('自动开启调度：监控未启动 → 手动 pollOnce（07:00）不触�
 });
 
 test('第三轮：真实开启路径被窗口拦下 → trigger 带 targetAction=enable（动作标签不得缺失）', async (t) => {
-  const clock = makeClock(shanghaiMs('2026-09-12', '06:59'));
+  const clock = makeClock(shanghaiMs('2026-09-12', '00:04'));
   const { monitor, track } = await setupChengfangMonitor(t, {
-    clock,
+    clock, costCents: 9900,
     monitorChengfang: { pauseEnabled: true, enableEnabled: true },
     fixture: { plans: { '全店托管': [TUOGUAN_CLOSED], '商品自选': ZIXUAN_CLOSED(3) } },
   });
@@ -853,7 +846,7 @@ test('第三轮：真实开启路径被窗口拦下 → trigger 带 targetAction
   const tr = monitor.triggers.find((x) => x.mode === 'real' && x.blocked === 'window');
   assert.ok(tr, `必须产生真实 blocked_window trigger，实际：${JSON.stringify(monitor.triggers)}`);
   assert.strictEqual(tr.targetAction, 'enable', '真实开启 trigger 必须带 targetAction=enable');
-  assert.match(tr.reason || '', /时段|窗口|08:00|07:00/);
+  assert.match(tr.reason || '', /00:05/);
   assert.strictEqual(track.sessions, 0, '窗口拦截零页面会话');
   assert.strictEqual(monitor.actions.length, 0, '零动作');
 });
@@ -861,11 +854,12 @@ test('第三轮：真实开启路径被窗口拦下 → trigger 带 targetAction
 test('自动开启调度：enableEnabled=false → 07:00 相位 blocked，零页面会话、零动作', async (t) => {
   const clock = makeClock(shanghaiMs('2026-09-12', '07:00'));
   const { monitor, track } = await setupChengfangMonitor(t, {
-    clock,
+    clock, costCents: 9900,
     monitorChengfang: { pauseEnabled: true, enableEnabled: false, enableSchedulerEnabled: true },
     fixture: { plans: { '全店托管': [TUOGUAN_CLOSED], '商品自选': ZIXUAN_CLOSED(3) } },
   });
-  await startLoopAndSettle(monitor, clock);
+  monitor.startEnableScheduler();
+  await waitFor(()=>!!monitor._enableSchedule.lastRunAt,8000);
   assert.strictEqual(track.sessions, 0, 'enableEnabled=false 不打开乘方页');
   assert.strictEqual(monitor.actions.length, 0, '零开启动作');
   assert.strictEqual(monitor.batches['shop-001'], undefined, '无开启批次');
@@ -876,17 +870,18 @@ test('自动开启调度：enableEnabled=false → 07:00 相位 blocked，零页
 test('自动开启调度：realMode=false → 开启相位为演练（枚举目标，零业务点击）', async (t) => {
   const clock = makeClock(shanghaiMs('2026-09-12', '07:00'));
   const { monitor, track } = await setupChengfangMonitor(t, {
-    clock,
+    clock, costCents: 9900,
     execution: { realMode: false, dryRun: true },
     monitorChengfang: { pauseEnabled: true, enableEnabled: true, enableSchedulerEnabled: true },
     fixture: { plans: { '全店托管': [TUOGUAN_CLOSED], '商品自选': ZIXUAN_CLOSED(5) } },
   });
-  await startLoopAndSettle(monitor, clock);
+  monitor.startEnableScheduler();
+  await waitFor(()=>!!monitor._enableSchedule.lastRunAt,8000);
   await waitFor(() => monitor.triggers.length >= 1, 8000, '开启演练 trigger 记录');
   const tr = monitor.triggers[0];
   assert.strictEqual(tr.mode, 'dry', '演练模式');
   assert.strictEqual(tr.targetCount, 6, '枚举 1 托管 + 5 商品自选');
-  assert.match(tr.reason, /每日 7:00 自动开启/);
+  assert.match(tr.reason, /每日 00:05 后首次开启检查/);
   assert.strictEqual((track.clickLog || []).length, 0, '演练零业务点击（开关/开启/删除均不点）');
   assert.strictEqual(deleteClicks(track.clickLog).length, 0);
   assert.strictEqual(monitor.actions.length, 0, '演练不产生真实动作记录');
@@ -969,8 +964,8 @@ test('上线：独立停用每日开启 → 07:00 零请求；持久化停用标
   monitor2.stopEnableScheduler({ byUser: false, reason: 'test-cleanup' });
 });
 
-test('上线：凌晨启动调度器（前日无记录）→ 记录"错过窗口"原因，不擅自补开，下次=当日 07:00（第 10 阶段：窗口 [enableHour,24)，missed 在次日凌晨判定）', async (t) => {
-  const clock = makeClock(shanghaiMs('2026-09-13', '00:30'));
+test('上线：凌晨启动调度器（前日无记录）→ 记录"错过窗口"原因，不擅自补开，下次=当日 00:05（第 10 阶段：窗口 [enableHour,24)，missed 在次日凌晨判定）', async (t) => {
+  const clock = makeClock(shanghaiMs('2026-09-13', '00:03'));
   const { monitor, track } = await setupChengfangMonitor(t, {
     clock,
     execution: { realMode: false, dryRun: true },
@@ -987,7 +982,8 @@ test('上线：凌晨启动调度器（前日无记录）→ 记录"错过窗口
   assert.strictEqual(monitor.triggers.length, 0);
   const next = new Date(es.nextRunAt);
   const wall = shanghaiWall(next.getTime());
-  assert.strictEqual(wall.hour, 7, '下次开启必须是明日 07:00（上海）');
+  assert.strictEqual(wall.hour, 0, '下次开启必须是明日 00:05（上海）');
+  assert.equal(wall.minute,5);
   assert.strictEqual(wall.date, '2026-09-13');
 });
 // 补充（第 10 阶段）：过点启动（如 15:00）不再当日记 missed——窗口持续到午夜，
@@ -996,6 +992,7 @@ test('上线：凌晨启动调度器（前日无记录）→ 记录"错过窗口
 test('上线：当日已 success 后窗口内重启 → 不重复开启（真实模式，零新会话）', async (t) => {
   const clock = makeClock(shanghaiMs('2026-09-12', '06:59'));
   const { monitor, track, dataDir, cfgResult, controller, reader } = await setupChengfangMonitor(t, {
+    costCents: 9900, orders: 100, // 验证正常开启去重，超标时应受保护
     clock,
     monitorChengfang: { enableSchedulerEnabled: true, enableEnabled: true },
     execution: { realMode: true, dryRun: false, readbackTimeoutMs: 3000, readbackIntervalMs: 500 },
@@ -1147,7 +1144,7 @@ test('每日开启前置门：第 1 天真实开启成功 → 第 2 天 07:00 �
   const { makeClock, waitFor } = require('./helpers');
   const clock = makeClock(shanghaiMs('2026-09-21', '06:30'));
   const { monitor, track } = await setupChengfangMonitor(t, {
-    clock,
+    clock, costCents: 9900, orders: 100,
     execution: { realMode: true, dryRun: false },
     monitorChengfang: { enableSchedulerEnabled: true, enableEnabled: true },
     fixture: { plans: { '全店托管': [TUOGUAN_CLOSED], '商品自选': ZIXUAN_CLOSED(3) } }, // 全关 → 第 1 天需真实开启
@@ -1163,11 +1160,9 @@ test('每日开启前置门：第 1 天真实开启成功 → 第 2 天 07:00 �
 
   // 推进到第 2 天 07:00：相位完成后循环先等到 08:00（窗口结束）再等次日窗口，
   // 逐个释放等待门（每轮 releaseAll 前先等挂起，避免空放），直到第 2 天相位出现。
-  for (let gate = 0; gate < 4 && !((monitor.getEnablePhaseRecord(SHOP.id, '2026-09-22') || {}).status); gate += 1) {
-    await waitFor(() => clock.pending() >= 1, 8000, `第 ${gate + 1} 个等待门挂起`);
-    clock.releaseAll();
-    await new Promise((r) => setTimeout(r, 150));
-  }
+  await waitFor(()=>clock.pending()===1);
+  clock.advance(shanghaiMs('2026-09-22','07:00')-clock.now()-300000);
+  clock.releaseOne();
   await waitFor(() => {
     const r = monitor.getEnablePhaseRecord(SHOP.id, '2026-09-22');
     return r && r.status === 'success';
@@ -1181,7 +1176,7 @@ test('每日开启前置门：adBelief 未记录或为关 → 照常执行开启
   const { makeClock, waitFor } = require('./helpers');
   const clock = makeClock(shanghaiMs('2026-09-21', '06:30'));
   const { monitor, track } = await setupChengfangMonitor(t, {
-    clock,
+    clock, costCents: 9900, orders: 100,
     execution: { realMode: true, dryRun: false },
     monitorChengfang: { enableSchedulerEnabled: true, enableEnabled: true },
     fixture: { plans: { '全店托管': [TUOGUAN_CLOSED], '商品自选': ZIXUAN_CLOSED(3) } },
@@ -1201,7 +1196,7 @@ test('每日开启前置门：adBelief 持久化（重启后保留，跨进程�
   const { makeClock, waitFor } = require('./helpers');
   const clock = makeClock(shanghaiMs('2026-09-21', '06:30'));
   const h = await setupChengfangMonitor(t, {
-    clock,
+    clock, costCents: 9900, orders: 100,
     execution: { realMode: true, dryRun: false },
     monitorChengfang: { enableSchedulerEnabled: true, enableEnabled: true },
     fixture: { plans: { '全店托管': [TUOGUAN_CLOSED], '商品自选': ZIXUAN_CLOSED(3) } },
@@ -1303,4 +1298,81 @@ test('余额进入值守轮：pollOnce 后 today 与 shopRows 均有余额；下
   assert.strictEqual(st2.shopRows.find((x) => x.id === SHOP.id).costCents, 100, '费用照常');
   assert.strictEqual(monitor.triggers.length, 0, '两轮均无开关触发');
   assert.strictEqual(track.sessions, 0, '两轮零页面会话');
+});
+
+test('当日首查推迟且已超标，不派发开启，不把开关记成已开启', async t => {
+  const clock = makeClock(shanghaiMs('2026-12-25', '13:00'));
+  const {monitor,track}=await setupChengfangMonitor(t,{
+    clock, costCents:3332, orders:6,
+    execution:{realMode:true,dryRun:false},
+    monitorChengfang:{enableSchedulerEnabled:true,enableEnabled:true},
+    fixture:{plans:{'全店托管':[TUOGUAN_CLOSED],'商品自选':ZIXUAN_CLOSED(3)}},
+  });
+  await monitor._runShopEnablePhase(SHOP, {aborted:false}, '2026-12-25');
+  assert.equal(track.sessions,0);
+  const phase = monitor.getEnablePhaseRecord(SHOP.id,'2026-12-25');
+  assert.match(phase.reason,/暂停条件/);
+  assert.notEqual(phase.status,'success');
+  assert.notEqual(monitor.adBelief[SHOP.id]?.on,true);
+});
+
+test('在途登记接入真实控制器，保护期内迟到开启全量补停，费用已回落也不误开启',async t=>{
+  const clock=makeClock(shanghaiMs('2026-12-25','11:00'));
+  const {monitor,track,live}=await setupChengfangMonitor(t,{
+    clock,costCents:9900,orders:100,
+    monitorChengfang:{enableEnabled:true,pauseEnabled:true},
+    fixture:{plans:{'全店托管':[TUOGUAN_PLAN],'商品自选':ZIXUAN_PLANS(3)}},
+  });
+  const f=monitor._flight;
+  const pending=f.permit(SHOP.id,ACCOUNT_ID,'2026-12-25',()=>true);
+  pending.dispatch({ok:true,pageAccountId:ACCOUNT_ID},'全店托管',[TUOGUAN_PLAN.id],'click');
+  f.confirmPause(SHOP.id,f.pause(SHOP.id));
+  assert.equal((await monitor._executeEnableBatchForInner(SHOP,{}, {enableSource:'threshold_recovery'})).neverSent,true);
+  assert.equal(track.sessions,0);
+  await monitor.pollOnce('interval');
+  assert.equal(track.sessions,1);
+  assert.ok(live.rows.length===4 && live.rows.every(x=>x.switchChecked===false));
+  assert.ok(f.status(SHOP.id).pending);
+  assert.ok(f.status(SHOP.id).confirmed);
+});
+test('生产门禁覆盖行开关、批量及确认，回读完整后结束登记',async t=>{
+  const clock=makeClock(shanghaiMs('2026-12-25','11:00'));
+  const {monitor,track}=await setupChengfangMonitor(t,{
+    clock,costCents:9900,orders:100,
+    monitorChengfang:{enableEnabled:true,pauseEnabled:true},
+    fixture:{ui:"aurora",plans:{'全店托管':[TUOGUAN_CLOSED],'商品自选':ZIXUAN_CLOSED(3)}},
+    controllerWrap:async(_,page)=>{
+      await page.evaluate(()=>{
+        const dialog=document.querySelector('#cfdlg');
+        document.addEventListener('click',function intercept(event){
+          const button=event.target.closest('.aurora-qc-switch');
+          if(!button) return;
+          event.stopImmediatePropagation();
+          document.removeEventListener('click',intercept,true);
+          document.querySelector('#cfdlgtext').textContent='为保证投放的唯一性，温馨提示您乘方控成本开启后，受到互斥影响的放量投放-乘方计划、放量投放-全域计划将被暂停（如有）。同时小店随心推订单将被终止，终止后不可恢复。';
+          dialog.style.display='block';
+          document.querySelector('#cfok').onclick=()=>{dialog.style.display='none';button.click();};
+        },true);
+      });
+      return createChengfangController({requirePermit:true,loadWaitMs:40,tabWaitMs:10});
+    }
+  });
+  const r=await monitor._runShopEnablePhase(SHOP,{aborted:false},'2026-12-25');
+  assert.equal(r.outcome,'all_enabled_confirmed',r.reason);
+  assert.equal(track.sessions,1);
+  assert.equal(monitor._flight.status(SHOP.id).pending,false);
+  const rows=monitor._flight.transaction(db=>db.prepare('select stage,count(*) as n from dispatch group by stage').all());
+  assert.equal(rows.find(x=>x.stage==='click').n,4);
+  assert.equal(rows.find(x=>x.stage==='confirm').n,1,'只有托管有确认弹窗');
+});
+test('已暂停店同日费比回落，周期复核后恢复并解除保护',async t=>{
+  const clock=makeClock(shanghaiMs('2026-12-25','13:00'));
+  const {monitor,track}=await setupChengfangMonitor(t,{clock,costCents:9999,orders:100,
+    monitorChengfang:{enableEnabled:true,pauseEnabled:true},
+    fixture:{plans:{'全店托管':[TUOGUAN_CLOSED],'商品自选':ZIXUAN_CLOSED(3)}}});
+  const f=monitor._flight;f.confirmPause(SHOP.id,f.pause(SHOP.id));
+  monitor._recordBatch(SHOP.id,{outcome:'nothing_to_pause',allPausedConfirmed:true,counts:{confirmed:0}});
+  const r=await monitor.pollOnce('interval');
+  assert.equal(r.results[0].outcome,'all_enabled_confirmed',r.results[0].reason);
+  assert.equal(track.sessions,1);assert.equal(f.status(SHOP.id).held,false);
 });

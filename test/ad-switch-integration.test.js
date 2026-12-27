@@ -538,7 +538,7 @@ test('主链路集成：低于阈值 + 回读 off → 周期评估进入 enable 
   assert.strictEqual(j.currentAdState, 'off');
 });
 
-test('0 单费比巡查保持观察，当日未完成的每日首查仍可启动停投计划', async (t) => {
+test('0 单且无消耗时巡查保持现状，当日未完成的每日首查仍可启动停投计划', async (t) => {
   const { mon, calls } = await setupMonitor(t, {
     costCents: 0, orders: 0, adState: 'off', realMode: true,
     monitorExt: {
@@ -546,7 +546,7 @@ test('0 单费比巡查保持观察，当日未完成的每日首查仍可启动
     },
   });
   const patrol = await mon.pollOnce('test');
-  assert.equal(patrol.results[0].decision, DECISION.ZERO_ORDER_NO_PAUSE);
+  assert.equal(patrol.results[0].decision, DECISION.EQUAL_NO_ACTION);
   assert.equal(calls.enable, 0);
   assert.equal(calls.pause, 0);
 
@@ -1136,4 +1136,17 @@ test('三轮生命周期：确认关闭 → 无需关闭释放 → 恢复后再�
   assert.strictEqual(r3.batch.outcome, 'all_closed_confirmed');
   assert.strictEqual(orch.isBusy(SHOP.id), false);
   assert.strictEqual(closeAd, 4);
+});
+
+test('0 单巡查：19.99 元不动，20 元及以上对开启或混合店铺仅调用一次暂停', async (t) => {
+  for (const adState of ['on', 'mixed']) {
+    for (const costCents of [1999, 2000, 2001]) {
+      const { mon, calls } = await setupMonitor(t, { costCents, orders: 0, adState });
+      const { results } = await mon.pollOnce('interval');
+      const shouldPause = costCents >= 2000;
+      assert.equal(results[0].decision, shouldPause ? DECISION.SHOULD_PAUSE : DECISION.SPEND_PROTECTED);
+      assert.equal(calls.pause, shouldPause ? 1 : 0);
+      assert.equal(calls.enable, 0);
+    }
+  }
 });

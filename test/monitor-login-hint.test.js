@@ -364,6 +364,7 @@ test('巡查遇到登录页但尚未确认失效：保留失败原因，后续�
   });
 
   observedAt = now + 60_000;
+  behavior.costDate = behavior.orderDate = behavior.adsDate = '2026-11-28';
   behavior.costFetchedAt = behavior.orderFetchedAt = behavior.adsFetchedAt = new Date(observedAt).toISOString();
   monitor._injectedReader.readCostSummary = original;
   monitor.config.monitor.legacyWholeShopCloseEnabled = true;

@@ -1,33 +1,14 @@
 'use strict';
 
 /**
- * 规则判断 v3 —— 用户 2026-11-01 拍板的「规则 C」（全店口径）：
- *
- *   orders >= 1：当天累计推广费用 > 订单数 × 每单成本阈值（严格大于，整数分）
- *   orders === 0：一律不暂停（仅观察/告警、零点击），不因 costCents > 0 判为超标
- *
- * 判定实现（整数运算）：
- * - 订单数必须是非负整数；0 单是合法观测，不是数据异常；
- * - 只有 orders >= 1 才计算 over = costCents > orders × thresholdCents；
- *   0 单时 over / pauseEligible / roiTooLow 一律 false（expectedCents 仍为 0，仅供展示）；
- * - 恰好等于阈值不关闭（严格大于）；
- * - 禁止先算出"每单成本"四舍五入再比较（浮点精度陷阱）；
- * - 费用与订单必须同一店铺、同一业务日期（由 guard 校验后传入）。
- *
- * 取代旧口径：2026-10-27 零单修正与 2026-10-30 D55 中「0 单与正单同一公式、
- * 0 单正费用即 above / pauseEligible」的部分，自 2026-11-01 规则 C 起不再适用；
- * D55 取消 50 元消耗门槛的其余部分保持不变。
- *
- * 消耗门槛仍未恢复（方案 A 未采用）：
- * - SPEND_FLOOR_CENTS / spendFloorCents / spendProtected 仅为既有 API 兼容保留，
- *   恒为 0 / false，如实表达「无消耗门槛」；
- * - 规则 C 不引入新的金额门槛：暂停资格只由 orders >= 1 且严格超标决定。
+ * 全店当天消耗达到 20 元后，严格按费用分 > 订单数 × 每单阈值分判断。
+ * 真实 0 单的费用限额为 0。订单缺失或非法时拒绝判定。
+ * 上游核实费用、订单属于同店同日。比较时不对每单成本四舍五入。
  */
 
 const { DataGuardError } = require('../lib/errors');
 
-/** 兼容字段：消耗保护线已取消（D55），恒为 0；spendProtected 恒为 false。 */
-const SPEND_FLOOR_CENTS = 0;
+const SPEND_FLOOR_CENTS = 2000;
 
 /**
  * @param {object} p
@@ -48,18 +29,17 @@ function evaluateWholeShopCostPerOrder({ costCents, orders, thresholdCents }) {
     throw new DataGuardError(`每单成本阈值不是有效正整数分: ${JSON.stringify(thresholdCents)}`);
   }
   const expectedCents = orders * thresholdCents; // 整数运算：订单数×阈值分（0 单 → 0）
-  // 无消耗门槛：保护线为 0 时 spendProtected 恒 false（0 费用本身也不会 over）。
-  const spendProtected = SPEND_FLOOR_CENTS > 0 && costCents <= SPEND_FLOOR_CENTS;
-  // 规则 C（2026-11-01）：0 单只观察/告警，绝不进入暂停资格，即使 costCents > 0。
-  const zeroOrders = orders === 0;
-  const over = !zeroOrders && costCents > expectedCents;
+  const spendProtected = costCents < SPEND_FLOOR_CENTS;
+  const over = costCents > expectedCents;
   const pauseEligible = over && !spendProtected;
   const roiTooLow = pauseEligible;
   let reason;
-  if (zeroOrders) {
-    reason = `0 单观察：当天推广费用 ${costCents} 分，不暂停（规则 C：0 单一律仅观察/告警、零点击；expectedCents=0 仅作展示）`;
+  if (orders === 0) {
+    reason = `当天全店 0 单，消耗 ${costCents} 分，${spendProtected ? '不足' : '已达到'} ${SPEND_FLOOR_CENTS / 100} 元，${pauseEligible ? '满足暂停条件' : '不自动暂停'}`;
+  } else if (over && spendProtected) {
+    reason = `全店每单成本超标，当天消耗 ${costCents} 分不足 ${SPEND_FLOOR_CENTS / 100} 元，不自动暂停`;
   } else if (over) {
-    reason = `全店触发：当天推广费用 ${costCents} 分 > 订单数 ${orders} × 阈值 ${thresholdCents} 分 = ${expectedCents} 分（严格大于，恰好相等不关闭；无消耗门槛，暂停资格成立）`;
+    reason = `全店触发：当天推广费用 ${costCents} 分 > 订单数 ${orders} × 阈值 ${thresholdCents} 分 = ${expectedCents} 分（严格大于，恰好相等不关闭；暂停资格成立）`;
   } else {
     reason = `未触发：当天推广费用 ${costCents} 分 ≤ 订单数 ${orders} × 阈值 ${thresholdCents} 分 = ${expectedCents} 分`;
   }

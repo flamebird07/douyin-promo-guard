@@ -10,7 +10,9 @@
 
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
+const { createHash, webcrypto } = require('node:crypto');
 const vm = require('node:vm');
+const { Session } = require('node:inspector/promises');
 const {
   openQianchuanHome,
   createQianchuanCostReader,
@@ -130,38 +132,49 @@ test('覆盖表：总数对账/未解析/翻页失败/截断 任一不满足 →
 
 function makeStubPage({ url = 'https://qianchuan.jinritemai.com/home?aavid=1710242295996424', entryCount = 1, evaluateResponses = [], onGoto = null, bodyText = '', urlQueue = null, evaluateByFn = null } = {}) {
   const calls = { gotos: [], closes: 0, clicks: 0, evaluates: [] };
-  let urlIdx = 0;
+  let urlIdx = 0, homeProbe = false, settled = false;
+  // The controller reaches the account home before opening the ad detail/list.
+  const adUrl = urlQueue?.find(u => /uni-prom|promotion-v2/.test(u));
+  if (adUrl) urlQueue = [FXG_HOME, QC_HOME];
+  let destination;
   const nextUrl = () => (urlQueue ? (urlQueue[Math.min(urlIdx++, urlQueue.length - 1)]) : url);
   const page = {
     __calls: calls,
-    goto: async (u) => { calls.gotos.push(u); if (onGoto) return onGoto(u); return null; },
+    waitForEvent: async () => null,
+    goto: async (u) => { calls.gotos.push(u); if (/uni-prom/.test(u)) destination = u; homeProbe = u === FXG_HOME && !settled; if (onGoto) return onGoto(u); return null; },
     waitForTimeout: async () => {},
     waitForLoadState: async () => {},
     waitForFunction: async () => null,
     waitForURL: async () => null,
-    url: () => nextUrl(),
+    url: () => {
+      if (!homeProbe) return destination || nextUrl();
+      if (settled) { homeProbe = false; if (urlQueue?.[0] === FXG_HOME) urlIdx++; }
+      return FXG_HOME;
+    },
     title: async () => '巨量千川',
     screenshot: async () => {},
     reload: async () => {},
     goBack: async () => {},
     keyboard: { press: async () => {} },
     evaluate: async (fn, arg) => {
+      if (fn?.name === 'probeDoudianHomepageReadyInPage') { settled = true; return true; }
       const src = String(fn);
       calls.evaluates.push(src.slice(0, 60));
-      if (evaluateByFn) {
-        const r = evaluateByFn(src, arg);
-        if (r !== undefined) return r;
-      }
-      if (evaluateResponses.length) return evaluateResponses.shift();
-      // openQianchuanHome 会在到达千川后做账户视图探针：本 stub 聚焦导航/资源清理，
-      // 这里给出「账户视图已就绪、无弹窗」的稳定快照；弹窗安全由专门用例覆盖。
       if (/切至账户视图/.test(src)) {
         return {
-          href: 'https://qianchuan.jinritemai.com/home?aavid=1710242295996424',
+          href: page.url(),
           shopView: false, switchPresent: false, accountContent: true,
           popup: { present: false, safe: false, reason: 'none', closeTag: null },
         };
       }
+      if (adUrl && src.includes('标准投放')) destination = adUrl;
+      if (evaluateByFn) {
+        const r = evaluateByFn(src, arg, page.url());
+        if (r !== undefined) return r;
+      }
+      if (evaluateResponses.length && src.includes('pagePlanIds')) return evaluateResponses.shift();
+      // openQianchuanHome 会在到达千川后做账户视图探针：本 stub 聚焦导航/资源清理，
+      // 这里给出「账户视图已就绪、无弹窗」的稳定快照；弹窗安全由专门用例覆盖。
       return null;
     },
     getByText: () => ({
@@ -205,7 +218,7 @@ function makeStubPage({ url = 'https://qianchuan.jinritemai.com/home?aavid=17102
 test('资源清理：导航失败 → 本次创建的浏览器必须被关闭', async () => {
   const stub = makeStubPage({ onGoto: () => { throw new Error('net::ERR_TIMED_OUT'); } });
   await assert.rejects(
-    () => openQianchuanHome(LOGIN_CFG, { cookieFile: '测试店铺' }, { browserFactory: async () => stub.browser }),
+    () => openQianchuanHome(LOGIN_CFG, { name: '测试店铺', cookieFile: '测试店铺' }, { browserFactory: async () => stub.browser }),
     /net::ERR_TIMED_OUT/
   );
   assert.strictEqual(stub.calls.closes, 1, '初始化失败必须关闭浏览器');
@@ -214,7 +227,7 @@ test('资源清理：导航失败 → 本次创建的浏览器必须被关闭', 
 test('资源清理：入口缺失 → 浏览器必须被关闭', async () => {
   const stub = makeStubPage({ entryCount: 0, urlQueue: ['https://fxg.jinritemai.com/ffa/mshop/homepage/index'] });
   await assert.rejects(
-    () => openQianchuanHome(LOGIN_CFG, { cookieFile: '测试店铺' }, { browserFactory: async () => stub.browser }),
+    () => openQianchuanHome(LOGIN_CFG, { name: '测试店铺', cookieFile: '测试店铺' }, { browserFactory: async () => stub.browser }),
     /巨量千川/
   );
   assert.strictEqual(stub.calls.closes, 1);
@@ -231,7 +244,7 @@ const FXG_HOME = 'https://fxg.jinritemai.com/ffa/mshop/homepage/index';
 
 test('入口点击首次不弹新标签：同会话回首页重试一次后到达千川（entry-click，attempts=2）', async () => {
   const stub = makeStubPage({ urlQueue: [FXG_HOME, FXG_HOME, QC_HOME] });
-  const r = await openQianchuanHome(LOGIN_CFG, { cookieFile: '测试店铺', accountId: '1710242295996424' }, { browserFactory: async () => stub.browser });
+  const r = await openQianchuanHome(LOGIN_CFG, { name: '测试店铺', cookieFile: '测试店铺', accountId: '1710242295996424' }, { browserFactory: async () => stub.browser });
   assert.strictEqual(r.navMode, 'entry-click', '走入口点击路径');
   assert.ok(String(r.target.url()).includes('qianchuan.jinritemai.com'), '确实落在千川首页');
   assert.strictEqual(stub.calls.clicks, 2, '首次点击未到达 → 回首页再点一次（共 2 次），不无限点');
@@ -241,7 +254,7 @@ test('入口点击首次不弹新标签：同会话回首页重试一次后到�
 
 test('入口连续 3 次不弹标签：账户ID已知 → 直连千川首页兜底成功（direct-home-url）', async () => {
   const stub = makeStubPage({ entryCount: 0, urlQueue: [FXG_HOME, FXG_HOME, FXG_HOME, QC_HOME] });
-  const r = await openQianchuanHome(LOGIN_CFG, { cookieFile: '测试店铺', accountId: '1710242295996424' }, { browserFactory: async () => stub.browser });
+  const r = await openQianchuanHome(LOGIN_CFG, { name: '测试店铺', cookieFile: '测试店铺', accountId: '1710242295996424' }, { browserFactory: async () => stub.browser });
   assert.strictEqual(r.navMode, 'direct-home-url', '入口不可用 → 用文档证据地址直连');
   assert.ok(stub.calls.gotos.some((u) => u.includes('qianchuan.jinritemai.com/home?aavid=1710242295996424')), '直连 URL 必须带配置账户ID');
   assert.strictEqual(stub.calls.clicks, 0, '入口不存在时零点击');
@@ -250,7 +263,7 @@ test('入口连续 3 次不弹标签：账户ID已知 → 直连千川首页兜�
 test('入口 3 次 + 直连兜底均未到达千川：如实失败并关闭浏览器（绝不把首页/登录页当千川）', async () => {
   const stub = makeStubPage({ entryCount: 0, urlQueue: [FXG_HOME] });
   await assert.rejects(
-    () => openQianchuanHome(LOGIN_CFG, { cookieFile: '测试店铺', accountId: '1710242295996424' }, { browserFactory: async () => stub.browser }),
+    () => openQianchuanHome(LOGIN_CFG, { name: '测试店铺', cookieFile: '测试店铺', accountId: '1710242295996424' }, { browserFactory: async () => stub.browser }),
     /巨量千川/
   );
   assert.strictEqual(stub.calls.closes, 1, '失败必须关闭本次创建的浏览器');
@@ -258,7 +271,7 @@ test('入口 3 次 + 直连兜底均未到达千川：如实失败并关闭浏�
 
 test('入口点击后落到登录/授权中转页：不算到达千川，仍走重试与兜底', async () => {
   const stub = makeStubPage({ urlQueue: [FXG_HOME, 'https://qianchuan.jinritemai.com/login?aavid=1710242295996424', QC_HOME] });
-  const r = await openQianchuanHome(LOGIN_CFG, { cookieFile: '测试店铺', accountId: '1710242295996424' }, { browserFactory: async () => stub.browser });
+  const r = await openQianchuanHome(LOGIN_CFG, { name: '测试店铺', cookieFile: '测试店铺', accountId: '1710242295996424' }, { browserFactory: async () => stub.browser });
   assert.strictEqual(r.navMode, 'entry-click');
   assert.ok(!/\/login/.test(String(r.target.url())), '最终落点不得是登录页');
   assert.strictEqual(stub.calls.clicks, 2, '登录中转页不算成功 → 重试一次');
@@ -266,19 +279,21 @@ test('入口点击后落到登录/授权中转页：不算到达千川，仍走�
 
 // 费用读取的 evaluate 序列已含就绪探测（probeQianchuanConsumeReadiness 先于显式读取，
 // 且每次探测消费 2 个 evaluate：周期+卡片），旧的按次序 evaluateResponses 会错位 ——
-// 改为按序列化探针源码特征应答（shop-name/datepicker/out.push 分项/summaryCard 卡片/refreshTime）。
+// 账户身份单独读取，日期、卡片、分项和更新时间来自同一页面快照。
 function costEvaluateByFn(over = {}) {
-  return (src) => {
-    if (/shop-name/.test(src)) return over.account !== undefined ? over.account : { accountId: '1710242295996424', accountName: '伊人美' };
-    if (/report-shortcuts-datepicker/.test(src)) return ['2026-09-13', '2026-09-13'];
-    if (/out\.push/.test(src)) return over.breakdown !== undefined ? over.breakdown : [
-      { item: '乘方计划消耗', raw: '14.98' },
-      { item: '标准投放消耗', raw: '0.00' },
-      { item: '全域投放消耗', raw: '0.00' },
-      { item: '品牌投放消耗', raw: '0.00' },
-    ];
-    if (/summaryCard/.test(src)) return over.card !== undefined ? over.card : '账户整体消耗(元)16.45相比上周期+70.03%';
-    if (/refreshTime/.test(src)) return over.updatedAt !== undefined ? over.updatedAt : '更新于：09-13 11:17';
+  return (src, arg, href) => {
+    if (/shop-name/.test(src)) return over.account ?? { accountId: '1710242295996424', accountName: '伊人美' };
+    if (/report-shortcuts-datepicker/.test(src)) return {
+      href, period: ['2026-09-13', '2026-09-13'], shopView: false, loginVisible: false,
+      cardText: over.card ?? '账户整体消耗(元)16.45相比上周期+70.03%',
+      updatedAtRaw: over.updatedAt ?? '更新于：09-13 11:17',
+      breakdown: over.breakdown ?? [
+        { item: '乘方计划消耗', raw: '14.98' },
+        { item: '标准投放消耗', raw: '0.00' },
+        { item: '全域投放消耗', raw: '0.00' },
+        { item: '品牌投放消耗', raw: '0.00' },
+      ],
+    };
     return undefined;
   };
 }
@@ -289,7 +304,7 @@ test('费用读取：evaluate 序列驱动下输出账户/口径/分项（stub �
     evaluateByFn: costEvaluateByFn(),
   });
   const reader = createQianchuanCostReader({ loginCfg: LOGIN_CFG, nowFn: NOW, browserFactory: async () => stub.browser });
-  const summary = await reader.readCostSummary({ shopCfg: { id: '瑾漂亮潮流服饰', cookieFile: '测试店铺', accountId: '1710242295996424' } });
+  const summary = await reader.readCostSummary({ shopCfg: { id: '瑾漂亮潮流服饰', name: '测试店铺', cookieFile: '测试店铺', accountId: '1710242295996424' } });
   assert.strictEqual(summary.accountId, '1710242295996424');
   assert.strictEqual(summary.valueCents, 1645);
   assert.strictEqual(summary.businessDate, '2026-09-13');
@@ -305,7 +320,7 @@ test('费用读取：页面账户 ID 缺失仍可完成（Cookie 归属，ID 仅
   });
   const reader = createQianchuanCostReader({ loginCfg: LOGIN_CFG, nowFn: NOW, browserFactory: async () => stub.browser });
   const summary = await reader.readCostSummary({
-    shopCfg: { id: '瑾漂亮潮流服饰', cookieFile: '测试店铺', accountId: '1710242295996424' },
+    shopCfg: { id: '瑾漂亮潮流服饰', name: '测试店铺', cookieFile: '测试店铺', accountId: '1710242295996424' },
   });
   assert.strictEqual(summary.accountId, null, '缺失不得伪造成配置 ID');
   assert.strictEqual(summary.valueCents, 321);
@@ -321,7 +336,7 @@ test('费用读取：页面账户 ID 与配置不同 → 仍返回数据，不�
   });
   const reader = createQianchuanCostReader({ loginCfg: LOGIN_CFG, nowFn: NOW, browserFactory: async () => stub.browser });
   const summary = await reader.readCostSummary({
-    shopCfg: { id: '瑾漂亮潮流服饰', cookieFile: '测试店铺', accountId: '1710242295996424' },
+    shopCfg: { id: '瑾漂亮潮流服饰', name: '测试店铺', cookieFile: '测试店铺', accountId: '1710242295996424' },
   });
   assert.strictEqual(summary.valueCents, 800);
   assert.strictEqual(summary.accountId, '999000111222333', '观测原样保留，不回填配置');
@@ -375,13 +390,13 @@ test('Cookie 归属：店A→FAKE_A 文件、店B→FAKE_B 文件，各一次且
     const stubA = makeStubPage({ urlQueue: [FXG_HOME, QC_HOME] });
     const rA = await openQianchuanHome(
       cfg,
-      { id: 'shop-a-iso', cookieFile: nameA, accountId: '1710242295996424' },
+      { id: 'shop-a-iso', name: '店A', cookieFile: nameA, accountId: '1710242295996424' },
       { browserFactory: wrapBrowser(stubA) }
     );
     const stubB = makeStubPage({ urlQueue: [FXG_HOME, QC_HOME] });
     const rB = await openQianchuanHome(
       cfg,
-      { id: 'shop-b-iso', cookieFile: nameB, accountId: '1710242295996424' },
+      { id: 'shop-b-iso', name: '店B', cookieFile: nameB, accountId: '1710242295996424' },
       { browserFactory: wrapBrowser(stubB) }
     );
 
@@ -420,7 +435,7 @@ test('控制器 getAd 参数链路：shopCfg.accountId 进入详情页 URL；计
     ],
   });
   const controller = createQianchuanAdController({ loginCfg: LOGIN_CFG, nowFn: NOW, browserFactory: async () => stub.browser });
-  const shopCfg = { id: '瑾漂亮潮流服饰', cookieFile: '测试店铺', accountId: '1710242295996424' };
+  const shopCfg = { id: '瑾漂亮潮流服饰', name: '测试店铺', cookieFile: '测试店铺', accountId: '1710242295996424' };
   const r = await controller.getAd({ page: null, shopCfg, adId: fullId, adType: 'uni_promotion' });
   assert.strictEqual(r.found, true);
   assert.strictEqual(r.status, '已暂停');
@@ -449,7 +464,7 @@ test('控制器 getAd：详情页账户与配置不一致 → 拒绝', async () 
     ],
   });
   const controller = createQianchuanAdController({ loginCfg: LOGIN_CFG, nowFn: NOW, browserFactory: async () => stub.browser });
-  const r = await controller.getAd({ page: null, shopCfg: { id: 'x', cookieFile: '测试店铺', accountId: '1710242295996424' }, adId: '1794726122856516', adType: 'uni_promotion' });
+  const r = await controller.getAd({ page: null, shopCfg: { id: 'x', name: '测试店铺', cookieFile: '测试店铺', accountId: '1710242295996424' }, adId: '1794726122856516', adType: 'uni_promotion' });
   assert.strictEqual(r.found, false);
   assert.match(r.reason, /账户.*不一致/);
 });
@@ -458,7 +473,7 @@ test('控制器 getAd：配置缺少 accountId → AuthError（参数契约）',
   const stub = makeStubPage({});
   const controller = createQianchuanAdController({ loginCfg: LOGIN_CFG, nowFn: NOW, browserFactory: async () => stub.browser });
   await assert.rejects(
-    () => controller.getAd({ page: null, shopCfg: { id: 'x', cookieFile: '测试店铺' }, adId: '1794726122856516', adType: 'uni_promotion' }),
+    () => controller.getAd({ page: null, shopCfg: { id: 'x', name: '测试店铺', cookieFile: '测试店铺' }, adId: '1794726122856516', adType: 'uni_promotion' }),
     AuthError
   );
 });
@@ -476,7 +491,7 @@ test('getAd：缺失/未知 adType → 明确拒绝（不猜测路径）', async
   const controller = createQianchuanAdController({ loginCfg: LOGIN_CFG, nowFn: NOW, browserFactory: async () => stub.browser });
   for (const bad of [undefined, null, 'chengfang', 'unknown_type']) {
     await assert.rejects(
-      () => controller.getAd({ page: null, shopCfg: { id: 'x', cookieFile: '测试店铺', accountId: '1710242295996424' }, adId: '1794726122856516', adType: bad }),
+      () => controller.getAd({ page: null, shopCfg: { id: 'x', name: '测试店铺', cookieFile: '测试店铺', accountId: '1710242295996424' }, adId: '1794726122856516', adType: bad }),
       /未知投放类型|adType/
     );
   }
@@ -492,7 +507,7 @@ test('getAd 分派：同一稳定ID、不同类型 → 走不同读取路径', a
     ],
   });
   const cU = createQianchuanAdController({ loginCfg: LOGIN_CFG, nowFn: NOW, browserFactory: async () => stubU.browser });
-  const rU = await cU.getAd({ page: null, shopCfg: { id: 'x', cookieFile: '测试店铺', accountId: '1710242295996424' }, adId: '1794726122856516', adType: 'uni_promotion' });
+  const rU = await cU.getAd({ page: null, shopCfg: { id: 'x', name: '测试店铺', cookieFile: '测试店铺', accountId: '1710242295996424' }, adId: '1794726122856516', adType: 'uni_promotion' });
   assert.strictEqual(rU.found, true);
   assert.strictEqual(rU.adType, 'uni_promotion');
   assert.match(stubU.calls.gotos[1] || stubU.calls.gotos[0], /uni-prom\/detail/);
@@ -514,7 +529,7 @@ test('getAd 分派：同一稳定ID、不同类型 → 走不同读取路径', a
     },
   });
   const cS = createQianchuanAdController({ loginCfg: LOGIN_CFG, nowFn: NOW, browserFactory: async () => stubS.browser });
-  const rS = await cS.getAd({ page: null, shopCfg: { id: 'x', cookieFile: '测试店铺', accountId: '1710242295996424' }, adId: '1794726122856516', adType: 'standard' });
+  const rS = await cS.getAd({ page: null, shopCfg: { id: 'x', name: '测试店铺', cookieFile: '测试店铺', accountId: '1710242295996424' }, adId: '1794726122856516', adType: 'standard' });
   assert.strictEqual(rS.found, true);
   assert.strictEqual(rS.adType, 'standard');
   assert.strictEqual(rS.switchChecked, true, '标准路径读列表行开关（详情页无开关）');
@@ -532,7 +547,7 @@ test('getAd 分派：standard 列表中无该ID → found=false（不把其他ID
     },
   });
   const c = createQianchuanAdController({ loginCfg: LOGIN_CFG, nowFn: NOW, browserFactory: async () => stub.browser });
-  const r = await c.getAd({ page: null, shopCfg: { id: 'x', cookieFile: '测试店铺', accountId: '1710242295996424' }, adId: '1794726122856516', adType: 'standard' });
+  const r = await c.getAd({ page: null, shopCfg: { id: 'x', name: '测试店铺', cookieFile: '测试店铺', accountId: '1710242295996424' }, adId: '1794726122856516', adType: 'standard' });
   assert.strictEqual(r.found, false);
 });
 
@@ -567,7 +582,7 @@ test('scanId 快照：同 scanId 复用旧快照；scanId 变化强制新扫描�
     loginCfg: LOGIN_CFG, nowFn: NOW, browserFactory,
     adTypes: ['standard'], snapshotMaxAgeMinutes: 60, // TTL 很长，排除 TTL 过期的可能
   });
-  const shopCfg = { id: 'x', cookieFile: '测试店铺', accountId: '1710242295996424' };
+  const shopCfg = { id: 'x', name: '测试店铺', cookieFile: '测试店铺', accountId: '1710242295996424' };
 
   const p1 = await reader.listAdPage({ shopCfg, pageNo: 1, scanId: 'scan-1' });
   assert.strictEqual(scans, 1);
@@ -789,6 +804,10 @@ class PopupNode {
   }
   get textContent() { return this.ownText + this.children.map(c => c.textContent).join(''); }
   get innerText() { return this.textContent; }
+  get previousElementSibling() {
+    const siblings = this.parentElement?.children || [];
+    return siblings[siblings.indexOf(this) - 1] || null;
+  }
   getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? String(this.attrs[name]) : null; }
   hasAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name); }
   setAttribute(name, value) { this.attrs[name] = String(value); }
@@ -806,7 +825,7 @@ function popupMatches(node, compound) {
   for (const c of compound.match(/\.([\w-]+)/g) || []) {
     if (!node.classList.contains(c.slice(1))) return false;
   }
-  const attrRe = /\[([\w-]+)(?:([*^$]?)=)"([^"]*)"\]/g;
+  const attrRe = /\[([\w-]+)(?:([*]?=)"([^"]*)")?\]/g;
   let m;
   while ((m = attrRe.exec(compound))) {
     const actual = node.getAttribute(m[1]);
@@ -869,16 +888,163 @@ function buildPopupDom(opts = {}) {
   return { body, wrap, content, closes };
 }
 
-function runViewProbe(dom, arg) {
+function popupDomContext(dom, cdp = false, name) {
   const ctx = vm.createContext({
     document: {
       body: dom.body,
       querySelectorAll: sel => popupQueryAll(dom.body, sel),
+      querySelector: sel => popupQueryAll(dom.body, sel)[0] || null,
     },
     location: { href: QC_ACCOUNT_URL },
-    getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+    URL,
+    TextEncoder,
+    crypto: dom.crypto || webcrypto,
+    performance: { getEntriesByType: () => dom.resources || [] },
+    getComputedStyle: el => ({ display: el.attrs.display || 'block', visibility: 'visible' }),
+    window: dom.window,
+    getEventListeners: dom.getEventListeners,
+  }, { name });
+  if (cdp) {
+    dom.document = ctx.document;
+    if (dom.useCdpCommandLineAPI) {
+      vm.runInContext(`
+        const originalToString = Function.prototype.toString;
+        Function.prototype.toString = function () {
+          if (this === getEventListeners) return 'function getEventListeners() { [native code] }';
+          return originalToString.call(this);
+        };
+      `, ctx);
+    }
+  }
+  return ctx;
+}
+
+function runPopupDomProbe(dom, probe, arg) {
+  const ctx = popupDomContext(dom);
+  return vm.runInContext(`(${probe.toString()})(${JSON.stringify(arg || {})})`, ctx);
+}
+
+function runViewProbe(dom, arg) {
+  return runPopupDomProbe(dom, readQianchuanAccountViewInPage, arg);
+}
+
+function blockedCostFixture() {
+  const shopCfg = { id: '敏姐女装定制', name: '敏姐女装定制', cookieFile: '测试店铺' };
+  const dom = buildPopupDom({ rootClass: false, dialog: true, closes: 0, business: [], text: '' });
+  Object.assign(dom.wrap.attrs, { 'aria-modal': 'true', 'aria-labelledby': 'title' });
+  dom.content.className = '';
+  const first = dom.content.appendChild(new PopupNode('button', { type: 'button', 'aria-label': '关闭' }));
+  first.appendChild(new PopupNode('span', { 'aria-label': 'close' })).appendChild(new PopupNode('span', { 'aria-label': 'close' }));
+  dom.content.appendChild(new PopupNode('button', { type: 'button' }, '其他操作'));
+  const add = (name, text) => dom.body.appendChild(new PopupNode('div', { class: name }, text));
+  const header = add('shop-name', 'ID：' + new URL(QC_ACCOUNT_URL).searchParams.get('aavid'));
+  const picker = add('report-shortcuts-datepicker');
+  for (const date of ['2026-09-13', '2026-09-13']) picker.appendChild(new PopupNode('input')).value = date;
+  const stamp = add('refreshTime', '更新于：09-13 11:17');
+  const cards = ['账户整体消耗', '乘方计划消耗', '标准投放消耗', '全域投放消耗', '品牌投放消耗']
+    .map((name, index) => add('summaryCard', `${name}(元)${['16.45', '10.00', '6.45', '0.00', '0.00'][index]}相比上周期`));
+  const entry = makeStubPage({ url: FXG_HOME });
+  const target = makeStubPage().page;
+  const identity = { unique: true, name: shopCfg.name, loginVisible: false };
+  const calls = { probes: 0, checkpoints: 0, unexpected: 0 };
+  for (const page of [entry.page, target]) {
+    page.context = () => entry.context;
+    page.on = (_, listener) => { page.navigate = listener; };
+    page.off = () => { page.navigate = null; };
+    page.isClosed = () => false;
+  }
+  entry.page.waitForEvent = async () => target;
+  entry.page.evaluate = async fn => fn.name === 'probeDoudianHomepageReadyInPage' ? true :
+    fn.name === 'probeDoudianShopIdentityInPage' ? identity : null;
+  target.evaluate = async (fn, arg) => {
+    if (fn.name === 'probeQianchuanHeaderIdentityInPage') return runPopupDomProbe(dom, fn);
+    if (fn === readQianchuanAccountViewInPage && !arg.click) {
+      if (arg.passiveCost) calls.probes += 1;
+      return runViewProbe(dom, arg);
+    }
+    if (String(fn).includes('const needles')) return { loginForm: false, loginControl: false, loginDialog: false };
+    calls.unexpected += 1;
+    throw new Error('unexpected page operation');
+  };
+  const opts = { loginCfg: LOGIN_CFG, nowFn: NOW, browserFactory: async () => entry.browser,
+    sessionCheckpoint: async () => { calls.checkpoints += 1; }, evidenceDir: fixtureDir };
+  const read = () => createQianchuanCostReader(opts).readCostSummary({ shopCfg });
+  const check = () => {
+    assert.equal(entry.calls.closes, 1);
+    assert.equal(calls.checkpoints, 0);
+    assert.equal(calls.unexpected, 0);
+    assert.equal(target.navigate, null);
+    for (const node of popupQueryAll(dom.body, 'button')) {
+      assert.equal(node.clickCount, 0);
+      assert.equal(node.hasAttribute('data-qc-popup-close'), false);
+    }
+  };
+  target.navigate = null;
+  return { read, check, opts, shopCfg, dom, cards, picker, stamp, header, identity, target, calls, add };
+}
+
+test('敏姐零候选：弹窗仍在，仅费用入口双采样恢复当天账户消耗，不关闭不回写', async () => {
+  const fixture = blockedCostFixture();
+  const summary = await fixture.read();
+  const guard = require('../src/engine/guard');
+  guard.validateSummaryShape(summary, '全店推广费用');
+  guard.checkSourceIdentity(summary, fixture.shopCfg, '全店推广费用');
+  guard.checkBusinessDateToday(summary, '全店推广费用', NOW());
+  guard.checkFreshness(summary.fetchedAt, 30, NOW(), '全店推广费用');
+  guard.checkSourceAllowed(summary.source, true);
+  assert.equal(summary.valueCents, 1645);
+  assert.equal(summary.businessDate, '2026-09-13');
+  assert.equal(summary.accountId, new URL(QC_ACCOUNT_URL).searchParams.get('aavid'));
+  assert.equal(summary.breakdown.length, 5);
+  assert.deepEqual(summary.introOverlay.final, { dismissed: false, state: 'close-not-unique' });
+  assert.equal(fixture.calls.probes, 2);
+  fixture.check();
+});
+
+test('敏姐零候选：普通打开仍拒绝，不能给清单或控制器复用', async () => {
+  const fixture = blockedCostFixture();
+  await assert.rejects(openQianchuanHome(LOGIN_CFG, fixture.shopCfg, fixture.opts), /close-not-unique/);
+  assert.equal(fixture.calls.probes, 0);
+  fixture.check();
+});
+
+for (const [name, change] of Object.entries({
+  错店: fixture => { fixture.identity.name = '其他店'; },
+  非目标店: fixture => { fixture.shopCfg.id = '其他店'; },
+  跨上下文: fixture => { fixture.target.context = () => ({}); },
+  账户冲突: fixture => { fixture.header.ownText = 'ID：12345678'; },
+  店铺视图: fixture => fixture.add('title', '店铺视图：敏姐女装定制'),
+  周期跨日: fixture => { fixture.picker.children[0].value = '2026-09-12'; },
+  过期: fixture => { fixture.stamp.ownText = '更新于：09-13 10:00'; },
+  重复卡: fixture => fixture.add('summaryCard', '账户整体消耗(元)16.45'),
+  隐藏分项: fixture => { fixture.cards[4].visible = false; },
+  复核时登录: fixture => { fixture.target.waitForTimeout = async ms => { if (ms === 250) fixture.identity.loginVisible = true; }; },
+  弹窗内卡: fixture => { fixture.dom.body.children.splice(fixture.dom.body.children.indexOf(fixture.cards[0]), 1); fixture.dom.content.appendChild(fixture.cards[0]); },
+  分项不符: fixture => { fixture.cards[1].ownText = '乘方计划消耗(元)10.01'; },
+  登录残留: fixture => fixture.dom.body.appendChild(new PopupNode('input', { type: 'password' })),
+  多弹窗: fixture => fixture.dom.body.appendChild(new PopupNode('dialog')),
+  同址导航: fixture => { fixture.target.waitForTimeout = async ms => { if (ms === 250) fixture.target.navigate(); }; },
+  快照漂移: fixture => { fixture.target.waitForTimeout = async ms => { if (ms === 250) fixture.stamp.ownText = '更新于：09-13 11:18'; }; },
+})) {
+  test(`敏姐零候选：${name}继续拒绝且零点击`, async () => {
+    const fixture = blockedCostFixture();
+    change(fixture);
+    await assert.rejects(fixture.read(), /close-not-unique/);
+    fixture.check();
   });
-  return vm.runInContext(`(${readQianchuanAccountViewInPage.toString()})(${JSON.stringify(arg || {})})`, ctx);
+}
+
+function addDormantPopup(body) {
+  const dormant = buildPopupDom({ dialog: true });
+  const host = body.appendChild(new PopupNode('div', { display: 'none' }));
+  host.appendChild(dormant.body.children[0]);
+  // display:none 在祖先上生效，后代 computed display 仍可能是 block。
+  const collapsed = el => {
+    el.visible = false;
+    el.children.forEach(collapsed);
+  };
+  collapsed(host);
+  return { host, ...dormant };
 }
 
 test('弹窗安全判定：已证营销弹窗（唯一×+两个业务CTA+至多1个链接）→ safe 且打上本次标记', () => {
@@ -921,6 +1087,609 @@ test('弹窗安全判定：多关闭按钮/隐藏关闭按钮/关闭按钮无标
 
   const textOnlyWord = buildPopupDom({ closeText: '关闭', closeLabel: '' });
   assert.strictEqual(runViewProbe(textOnlyWord, { tag: 't' }).popup.reason, 'close-aria');
+});
+
+test('费用读取：仅关闭已证营销弹窗，独立 display:none 副本与业务按钮均零点击', async () => {
+  const live = buildPopupDom({ dialog: true });
+  const dormant = addDormantPopup(live.body);
+  const close = live.closes[0];
+  const shopName = '敏姐女装定制';
+  const switchButton = new PopupNode('button', {}, '切至账户视图');
+  close.click = () => {
+    close.clickCount += 1;
+    live.body.children = live.body.children.filter(child => child !== live.wrap.parentElement);
+    live.body.ownText = '店铺视图：' + shopName;
+    live.body.appendChild(switchButton);
+  };
+  const { page, calls } = makeAccountViewStub({
+    onSwitchClick: () => {
+      assert.strictEqual(close.clickCount, 1);
+      live.body.ownText = '';
+      live.body.children = live.body.children.filter(child => child !== switchButton);
+      const picker = live.body.appendChild(new PopupNode('div', { class: 'report-shortcuts-datepicker' }));
+      for (let i = 0; i < 2; i += 1) {
+        picker.appendChild(new PopupNode('input')).value = '2026-09-13';
+      }
+      live.body.appendChild(new PopupNode('div', { class: 'summaryCard' }, '账户整体消耗(元)16.45'));
+    },
+  });
+  page.getByText = (text, options) => {
+    assert.strictEqual(text, '店铺视图：' + shopName);
+    assert.strictEqual(options.exact, true);
+    return { count: async () => Number(live.body.ownText === text), isVisible: async () => true };
+  };
+  const originalEvaluate = page.evaluate;
+  page.evaluate = async (fn, arg) => {
+    if (fn === readQianchuanAccountViewInPage || String(fn).includes('report-shortcuts-datepicker')) {
+      return runPopupDomProbe(live, fn, arg);
+    }
+    return originalEvaluate(fn, arg);
+  };
+  let browserCloses = 0;
+  const reader = createQianchuanCostReader({
+    nowFn: NOW,
+    evidenceDir: fixtureDir,
+    sleep: VIEW_OPTS.sleep,
+    openSession: async (_cfg, shopCfg) => {
+      await ensureQianchuanAccountView(page, shopCfg, VIEW_OPTS);
+      return { target: page, browser: { close: async () => { browserCloses += 1; } } };
+    },
+  });
+  const summary = await reader.readCostSummary({ shopCfg: { id: shopName, name: shopName } });
+  assert.strictEqual(summary.valueCents, 1645);
+  assert.strictEqual(summary.businessDate, '2026-09-13');
+  assert.strictEqual(close.clickCount, 1);
+  assert.strictEqual(dormant.closes[0].clickCount, 0);
+  assert.ok([...live.content.children, ...dormant.content.children].filter(el => el !== close)
+    .every(el => el.clickCount === 0));
+  assert.strictEqual(calls.switchClicks, 1);
+  assert.strictEqual(browserCloses, 1);
+});
+
+test('弹窗安全判定：零尺寸、同根隐藏关闭钮及活跃的第二个根仍阻断', () => {
+  const zero = buildPopupDom({ dialog: true });
+  const extra = zero.body.appendChild(new PopupNode('button', { class: 'close-button', visible: false }));
+  const sameRoot = buildPopupDom({ dialog: true });
+  sameRoot.content.appendChild(new PopupNode('button', { class: 'close-button', visible: false, display: 'none' }));
+  const secondRoot = buildPopupDom({ dialog: true });
+  addDormantPopup(secondRoot.body);
+  secondRoot.body.appendChild(new PopupNode('div', { class: 'overall-release-modal-v2-wrap' }));
+  for (const dom of [zero, sameRoot, secondRoot]) {
+    const { popup } = runViewProbe(dom, { tag: 't', click: true });
+    assert.strictEqual(popup.reason, 'close-not-unique');
+    assert.strictEqual(popup.clicked, false);
+    assert.strictEqual(dom.closes[0].clickCount, 0);
+  }
+  assert.strictEqual(extra.clickCount, 0);
+});
+
+test('弹窗安全判定：排除独立隐藏副本后仍须通过业务按钮校验', () => {
+  const dom = buildPopupDom({ dialog: true, business: ['取消', '确定'] });
+  addDormantPopup(dom.body);
+  const { popup } = runViewProbe(dom, { tag: 't', click: true });
+  assert.strictEqual(popup.reason, 'business-label');
+  assert.strictEqual(popup.clicked, false);
+  assert.strictEqual(dom.closes[0].clickCount, 0);
+});
+
+test('弹窗安全判定：零候选时记录同一快照的弹窗结构，疑似关闭控件零点击', async () => {
+  const dom = buildPopupDom({ dialog: true, closes: 0, text: '不应进入错误消息的页面内容' });
+  const restyledClose = dom.content.appendChild(new PopupNode('button', { 'aria-label': '关闭' }));
+  restyledClose.appendChild(new PopupNode('iconpark-icon', { name: 'oc-icon-close' }));
+  const nonButton = dom.content.appendChild(new PopupNode('span', { class: 'close-button', role: 'button' }));
+  dom.body.appendChild(new PopupNode('button', { 'aria-label': '关闭' })); // 弹窗外控件
+  dom.content.appendChild(new PopupNode('button', { 'aria-label': '关闭', visible: false }));
+  const { page, calls } = makeAccountViewStub();
+  const originalEvaluate = page.evaluate;
+  let viewProbes = 0;
+  page.evaluate = async (fn, arg) => {
+    if (fn !== readQianchuanAccountViewInPage) return originalEvaluate(fn, arg);
+    viewProbes += 1;
+    assert.strictEqual(arg.click, undefined);
+    return runViewProbe(dom, arg);
+  };
+  await assert.rejects(() => ensureQianchuanAccountView(page, {}, VIEW_OPTS), err => {
+    assert.ok(err instanceof DataGuardError);
+    assert.match(err.message, /安全判定（close-not-unique），关闭按钮总数=0、可见=0、display:none 隐藏=0/);
+    const diag = /零候选 DOM=(\{[^}]+\})/.exec(err.message);
+    assert.ok(diag);
+    assert.deepStrictEqual(JSON.parse(diag[1]), {
+      dialogs: 1, knownRoots: 1, knownMasks: 0, content: 1,
+      closeLabelButtons: 1, closeMarkerNonButtons: 1, closeIcons: 1, marketingButtons: 2,
+    });
+    assert.doesNotMatch(err.message, /未知对话框指纹/);
+    assert.doesNotMatch(err.message, /不应进入错误消息的页面内容/);
+    return true;
+  });
+  assert.strictEqual(viewProbes, 1);
+  assert.strictEqual(calls.switchClicks, 0);
+  assert.strictEqual(restyledClose.clickCount, 0);
+  assert.strictEqual(nonButton.clickCount, 0);
+});
+
+test('弹窗安全判定：区分独立未知对话框、已知根遮罩与无弹窗，均不点击', () => {
+  const unknown = buildPopupDom({ rootClass: false, dialog: true, closes: 0, business: [] });
+  const maskOnly = buildPopupDom({ closes: 0, business: [] });
+  const root = maskOnly.body.children[0];
+  root.visible = false; // 零尺寸根的子遮罩仍可见
+  maskOnly.content.visible = false;
+  root.appendChild(new PopupNode('div', { class: 'mask' }));
+  const none = buildPopupDom({ rootClass: false, closes: 0, business: [] });
+  none.body.appendChild(new PopupNode('div', { class: 'mask' })); // 未知根下遮罩原有口径不变
+
+  for (const [dom, dialogs, knownMasks, content] of [[unknown, 1, 0, 1], [maskOnly, 0, 1, 0]]) {
+    const { popup } = runViewProbe(dom, { tag: 't', click: true });
+    assert.strictEqual(popup.reason, 'close-not-unique');
+    assert.strictEqual(popup.safe, false);
+    assert.strictEqual(popup.clicked, false);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(popup.zeroCloseStructure)), {
+      dialogs, knownRoots: 0, knownMasks, content,
+      closeLabelButtons: 0, closeMarkerNonButtons: 0, closeIcons: 0, marketingButtons: 0,
+    });
+    assert.strictEqual(Boolean(popup.unknownDialogFingerprint), dialogs > 0);
+  }
+  const { popup } = runViewProbe(none, { tag: 't', click: true });
+  assert.strictEqual(popup.present, false);
+  assert.strictEqual(popup.zeroCloseStructure, undefined);
+  assert.strictEqual(popup.clicked, false);
+});
+
+test('弹窗安全判定：未知对话框的有界指纹随 DataGuardError 上报，零标记零点击', async () => {
+  const privateText = '<b>页面文本</b> https://example.invalid/private cookie=synthetic';
+  const dom = buildPopupDom({ rootClass: false, dialog: true, closes: 0, business: [], text: privateText });
+  dom.wrap.attrs['aria-modal'] = 'true';
+  dom.wrap.attrs['aria-describedby'] = privateText;
+  dom.wrap.className = 'shepherd-element shepherd-firefly-custom ' + privateText;
+  const button = dom.content.appendChild(new PopupNode('button', { 'aria-label': '关闭' }));
+  const marker = dom.content.appendChild(new PopupNode('span', { class: 'close-button', role: 'button' }));
+  dom.content.appendChild(new PopupNode('input', { value: privateText }));
+  dom.content.appendChild(new PopupNode('a', { href: privateText, 'aria-label': privateText }));
+  dom.content.appendChild(new PopupNode('firefly-react-content'));
+  dom.content.appendChild(new PopupNode('button', { visible: false }));
+  for (let i = 0; i < 35; i += 1) dom.content.appendChild(new PopupNode('button'));
+  for (let i = 0; i < 4; i += 1) dom.body.appendChild(new PopupNode('dialog'));
+  const direct = runViewProbe(dom, { tag: 'probe', click: true });
+  assert.strictEqual(direct.popup.reason, 'close-not-unique');
+  assert.strictEqual(direct.popup.safe, false);
+  assert.strictEqual(direct.popup.clicked, false);
+  assert.strictEqual(direct.popup.closeTag, null);
+  const { page, calls } = makeAccountViewStub();
+  const originalEvaluate = page.evaluate;
+  let probes = 0;
+  page.evaluate = async (fn, arg) => {
+    if (fn !== readQianchuanAccountViewInPage) return originalEvaluate(fn, arg);
+    probes += 1;
+    assert.strictEqual(arg.click, undefined);
+    return runViewProbe(dom, arg);
+  };
+  await assert.rejects(() => ensureQianchuanAccountView(page, {}, VIEW_OPTS), err => {
+    assert.ok(err instanceof DataGuardError);
+    assert.match(err.reason, /未通过安全判定（close-not-unique）/);
+    assert.doesNotMatch(err.reason, /页面文本|example\.invalid|synthetic|<b>/);
+    const match = /未知对话框指纹=(.+)：停止后续点击，未点击业务按钮$/.exec(err.reason);
+    assert.ok(match);
+    assert.ok(match[1].length <= 1024);
+    const shape = {
+      tag: 'DIV', roleDialog: true, ariaModal: true, labelled: false, described: true,
+      shepherd: true, firefly: true, moreNodes: true, buttons: 25, roleButtons: 1,
+      fields: 1, links: 1, closeLabels: 1, closeClasses: 1, fireflyHosts: 1,
+    };
+    const nativeDialog = {
+      tag: 'DIALOG', roleDialog: false, ariaModal: false, labelled: false, described: false,
+      shepherd: false, firefly: false, moreNodes: false, buttons: 0, roleButtons: 0,
+      fields: 0, links: 0, closeLabels: 0, closeClasses: 0, fireflyHosts: 0,
+    };
+    assert.deepStrictEqual(JSON.parse(match[1]), {
+      version: 1, moreDialogs: true, dialogs: [shape, nativeDialog, nativeDialog],
+    });
+    return true;
+  });
+  assert.strictEqual(probes, 1);
+  assert.strictEqual(calls.switchClicks, 0);
+  assert.ok(dom.content.children.every(el => el.clickCount === 0));
+  assert.strictEqual(button.hasAttribute('data-qc-popup-close'), false);
+  assert.strictEqual(marker.hasAttribute('data-qc-popup-close'), false);
+});
+
+test('未知弹窗绑定证据：同快照关联构建、首按钮、两枚标记及代理链，零点击', async () => {
+  const dom = buildPopupDom({ rootClass: false, dialog: true, closes: 0, business: [] });
+  Object.assign(dom.wrap.attrs, { 'aria-modal': 'true', 'aria-labelledby': 'private-title' });
+  const first = dom.content.appendChild(new PopupNode('button', { type: 'button', 'aria-label': 'close', class: 'private-button' }));
+  const icon = first.appendChild(new PopupNode('span', { 'aria-label': 'close', onclick: 'private-inline' }));
+  const glyph = icon.appendChild(new PopupNode('span', { 'aria-label': 'close' }));
+  const second = dom.content.appendChild(new PopupNode('button', { type: 'button' }, 'private-business'));
+  Object.defineProperty(icon, 'onclick', { get() { assert.fail('不得读取 inline getter'); } });
+  Object.defineProperty(second, '__reactProps$fixture', { get() { assert.fail('不得读取第二按钮处理器'); } });
+  for (const node of [first, icon, glyph, second, dom.content, dom.wrap]) {
+    node.dispatchEvent = () => assert.fail('不得派发事件');
+  }
+  function closeCurrent() { assert.fail('https://example.invalid/?token=private-query&cookie=private-cookie'); }
+  function delegatedCapture() { assert.fail('private-delegate'); }
+  function modalComponent() { assert.fail('private-component'); }
+  first.__reactProps$fixture = { onClick: closeCurrent };
+  Object.defineProperty(first.__reactProps$fixture, 'onClickCapture', {
+    get() { assert.fail('不得执行 React props getter'); },
+  });
+  dom.content.__reactProps$fixture = { onClickCapture: delegatedCapture };
+  dom.body._reactListeningFixture = true;
+  dom.body.onclick = delegatedCapture;
+  const root = { tag: 3, stateNode: {} };
+  root.stateNode.current = root;
+  let parentFiber = root;
+  for (let i = 0; i < 32; i += 1) parentFiber = { tag: 0, return: parentFiber };
+  const component = { tag: 0, type: modalComponent, memoizedProps: { onClose: closeCurrent }, return: parentFiber };
+  const dialog = { tag: 5, stateNode: dom.wrap, return: component };
+  first.__reactFiber$fixture = {
+    tag: 5, memoizedProps: {},
+    alternate: { tag: 5, memoizedProps: first.__reactProps$fixture, return: dialog },
+  };
+
+  const script = 'https://example.invalid/private-build.123.js';
+  dom.body.appendChild(new PopupNode('script', { src: script + '?token=private-query#private-fragment' }));
+  dom.resources = [
+    { initiatorType: 'fetch', name: 'https://example.invalid/private-data' },
+    { initiatorType: 'script', name: script + '#private-timing' },
+    ...Array.from({ length: 44 }, (_, i) => ({ initiatorType: 'script', name: script + i })),
+  ];
+  const hash = source => createHash('sha256').update(source).digest('hex').slice(0, 32);
+  const { page, calls } = makeAccountViewStub();
+  const parseBinding = reason => JSON.parse(/未知对话框绑定证据=(.+)：停止后续点击，未点击业务按钮$/.exec(reason)[1]);
+  const originalEvaluate = page.evaluate;
+  let probes = 0;
+  page.evaluate = async (fn, arg) => {
+    if (fn !== readQianchuanAccountViewInPage) return originalEvaluate(fn, arg);
+    probes += 1;
+    assert.strictEqual(arg.click, undefined);
+    return runViewProbe(dom, arg);
+  };
+  await assert.rejects(() => ensureQianchuanAccountView(page, {}, VIEW_OPTS), err => {
+    assert.ok(err instanceof DataGuardError);
+    assert.match(err.reason, /安全判定（close-not-unique）/);
+    assert.doesNotMatch(err.reason, /private-|example\.invalid|aavid=|token=/);
+    const match = /未知对话框绑定证据=(.+)：停止后续点击，未点击业务按钮$/.exec(err.reason);
+    assert.ok(match);
+    assert.ok(Buffer.byteLength(JSON.stringify({ kind: 'shop-read', reason: err.reason })) <= 16384);
+    const binding = JSON.parse(match[1]);
+    assert.strictEqual(binding.status, 'captured');
+    assert.strictEqual(binding.path, '/home');
+    assert.strictEqual(binding.build.limited, true);
+    assert.strictEqual(binding.build.scripts.length, 40);
+    assert.deepStrictEqual(binding.build.scripts[0], { dom: true, timing: true, path: hash(script) });
+    assert.deepStrictEqual(binding.firstButton, {
+      index: 0, textKind: 'empty', ariaLabelKind: 'close', labelledBy: false,
+      type: 'button', formAssociated: false, disabled: false, descendantMarkers: 2,
+    });
+    assert.strictEqual(binding.dom.complete, true);
+    assert.strictEqual(binding.dom.dialogAt, 2);
+    const [button, parent, , body] = binding.dom.buttonToRoot;
+    assert.strictEqual(button.classes, hash('private-button'));
+    assert.strictEqual(button.closeLabel, 'en');
+    assert.strictEqual(body.reactDelegation, true);
+    assert.strictEqual(binding.dom.unlistedNativeListeners, 'unobservable');
+    assert.deepStrictEqual(binding.dom.nativeClick, { status: 'unavailable', reason: 'cdp-session-interface-unavailable' });
+    assert.deepStrictEqual(binding.dom.markersToButton.map(chain => ({
+      complete: chain.complete,
+      labels: chain.nodes.map(node => node.closeLabel),
+      inline: chain.nodes.map(node => node.inlineClick),
+    })), [
+      { complete: true, labels: ['en'], inline: [true] },
+      { complete: true, labels: ['en', 'en'], inline: [false, true] },
+    ]);
+    assert.strictEqual(binding.react.hostPropsMatch, true);
+    assert.strictEqual(binding.react.rootCurrent, true);
+    assert.strictEqual(binding.react.rootCurrentIdentity, 'same-fiber');
+    assert.strictEqual(binding.react.termination, 'host-root');
+    assert.strictEqual(binding.react.buttonToRoot[35].kind, 3);
+    assert.strictEqual(binding.react.buttonToRoot[1].dialog, true);
+    const owner = binding.react.buttonToRoot[2];
+    assert.strictEqual(owner.component, hash(modalComponent.toString()));
+    assert.strictEqual(owner.handlers.onClose, button.react.onClick);
+    assert.strictEqual(binding.callbacks[button.react.onClick].source, hash(closeCurrent.toString()));
+    assert.strictEqual(binding.callbacks[button.react.onClick].sourceLength, closeCurrent.toString().length);
+    assert.strictEqual(binding.callbacks[button.react.onClick].sourcePrefix, 'function closeCurrent() { assert.fail(');
+    assert.strictEqual(binding.callbacks[button.react.onClick].sourceTruncated, true);
+    assert.strictEqual(binding.callbacks[button.react.onClick].sourceOmitted, 'privacy');
+    assert.strictEqual(body.domOnClick, parent.react.onClickCapture);
+    assert.strictEqual(binding.callbacks[body.domOnClick].source, hash(delegatedCapture.toString()));
+    return true;
+  });
+  assert.strictEqual(probes, 1);
+  assert.strictEqual(calls.switchClicks, 0);
+  for (const node of [first, icon, glyph, second, dom.content, dom.wrap]) {
+    assert.strictEqual(node.clickCount, 0);
+    assert.strictEqual(node.hasAttribute('data-qc-popup-close'), false);
+  }
+
+  const listener = () => { assert.fail('private-native-listener'); };
+  dom.window = {};
+  dom.useCdpCommandLineAPI = true;
+  first.getRootNode = () => dom.document;
+  const queried = [];
+  dom.getEventListeners = node => {
+    queried.push(node);
+    if (node === first) return { click: [{ listener, useCapture: true }] };
+    if (node === dom.window) return { click: [{ listener, useCapture: false }] };
+    return {};
+  };
+  let detached = false;
+  root.alternate = { tag: 3 };
+  root.stateNode.current = root.alternate;
+  page.context = () => ({
+    newCDPSession: async target => {
+      assert.strictEqual(target, page);
+      let handle;
+      return {
+        send: async (method, params) => {
+          if (method === 'Runtime.evaluate') {
+            assert.strictEqual(params.includeCommandLineAPI, true);
+            assert.strictEqual(params.returnByValue, undefined);
+            handle = await vm.runInContext(params.expression, popupDomContext(dom, true));
+            return { result: { objectId: 'snapshot' } };
+          }
+          assert.strictEqual(method, 'Runtime.callFunctionOn');
+          assert.strictEqual(params.objectId, 'snapshot');
+          assert.strictEqual(params.returnByValue, true);
+          return { result: { value: await handle.finish() } };
+        },
+        detach: async () => { detached = true; },
+      };
+    },
+  });
+  await assert.rejects(() => ensureQianchuanAccountView(page, {}, VIEW_OPTS), err => {
+    assert.doesNotMatch(err.reason, /private-native-listener/);
+    const binding = parseBinding(err.reason);
+    assert.strictEqual(binding.react.rootCurrent, false);
+    assert.strictEqual(binding.react.rootCurrentIdentity, 'alternate');
+    assert.strictEqual(binding.dom.unlistedNativeListeners, 'enumerated');
+    assert.deepStrictEqual(binding.dom.nativeClick.listeners, [
+      { at: 0, capture: true, source: hash(listener.toString()) },
+      { at: 'window', capture: false, source: hash(listener.toString()) },
+    ]);
+    return true;
+  });
+  assert.strictEqual(detached, true);
+  assert.ok(queried.includes(dom.document));
+  assert.ok(!queried.includes(second));
+
+  dom.useCdpCommandLineAPI = false;
+  dom.getEventListeners = () => assert.fail('不得执行页面定义的同名函数');
+  await assert.rejects(() => ensureQianchuanAccountView(page, {}, VIEW_OPTS), err => {
+    const binding = parseBinding(err.reason);
+    assert.strictEqual(binding.dom.nativeClick.reason, 'cdp-listener-api-unavailable');
+    assert.strictEqual(binding.status, 'captured');
+    return true;
+  });
+  Object.defineProperty(component, 'return', { get() { assert.fail('不得读取 Fiber return getter'); } });
+  const ended = await runViewProbe(dom, { click: true });
+  assert.strictEqual(ended.popup.unknownDialogBinding.react.termination, 'return-accessor');
+  assert.strictEqual(ended.popup.unknownDialogBinding.react.rootCurrent, null);
+  dom.crypto = { subtle: { digest: async () => { throw new Error('private-digest-error'); } } };
+  const { popup } = await runViewProbe(dom, { tag: 'qc-recheck', click: true });
+  assert.strictEqual(popup.reason, 'close-not-unique');
+  assert.strictEqual(popup.safe, false);
+  assert.strictEqual(popup.clicked, false);
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(popup.unknownDialogBinding)), {
+    version: 2, status: 'unavailable', reason: 'binding-capture-failed',
+  });
+  assert.strictEqual(first.clickCount + second.clickCount, 0);
+});
+
+test('未知弹窗闭包 I：真实 V8 对象、同快照传播、失败及漂移均零点击', async () => {
+  const session = new Session();
+  session.connect();
+  let contextId;
+  const name = 'qianchuan-closure-fixture';
+  session.on('Runtime.executionContextCreated', ({ params }) => {
+    if (params.context.name === name) contextId = params.context.id;
+  });
+  try {
+    await session.post('Runtime.enable');
+    const dom = buildPopupDom({ rootClass: false, dialog: true, closes: 0, business: [] });
+    dom.wrap.attrs['aria-modal'] = 'true';
+    const first = dom.content.appendChild(new PopupNode('button', { type: 'button', 'aria-label': 'close' }));
+    first.appendChild(new PopupNode('span', { 'aria-label': 'close' }));
+    first.appendChild(new PopupNode('span', { 'aria-label': 'close' }));
+    const second = dom.content.appendChild(new PopupNode('button', { type: 'button' }, 'fixture action'));
+    Object.defineProperty(second, '__reactProps$fixture', { get() { assert.fail('第二按钮不可读取或调用'); } });
+    dom.window = {};
+    dom.useCdpCommandLineAPI = true;
+    first.getRootNode = () => dom.document;
+    const hash = source => createHash('sha256').update(source).digest('hex');
+    const script = `(() => {
+      let calls = 0;
+      function ny(){}
+      function other(){ calls++; }
+      function terminal(){ calls++; const x = "private-fixture-token"; }
+      function forward(J){ return function inner(n){null==J||J(n)}; }
+      function bind(I){ return function H(n){null==I||I(n)}; }
+      return { ny, other, terminal, forward, bind, count: () => calls };
+    })()
+//# sourceURL=closure-fixture.js`;
+    let fixture;
+    dom.getEventListeners = node => {
+      if (node === first) return { click: [{ listener: fixture.ny, useCapture: false }] };
+      if (node === dom.document) return { click: Array.from({ length: 20 }, () =>
+        ({ listener: fixture.other, useCapture: true })) };
+      if (node === dom.window) return { click: [{ listener: fixture.other, useCapture: false }] };
+      return {};
+    };
+    const ctx = popupDomContext(dom, true, name);
+    fixture = vm.runInContext(script, ctx);
+    assert.ok(contextId, 'Inspector VM context');
+    const { page, calls } = makeAccountViewStub();
+    const original = page.evaluate;
+    page.evaluate = (fn, arg) => fn === readQianchuanAccountViewInPage ?
+      runViewProbe(dom, arg) : original(fn, arg);
+    let detached = 0;
+    let drift = false;
+    let unreadable = false;
+    let navigation = false;
+    let pageUrl = QC_ACCOUNT_URL;
+    page.url = () => pageUrl;
+    page.context = () => ({
+      newCDPSession: async target => {
+        assert.strictEqual(target, page);
+        return {
+          send: async (method, params) => {
+            if (method === 'Runtime.evaluate') return session.post(method, { ...params, contextId });
+            if (unreadable && method === 'Runtime.getProperties') throw new Error('private-inspector-error');
+            if (method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('this.finish')) {
+              if (drift) first.__reactProps$fixture = { ...first.__reactProps$fixture, onClick: fixture.bind(null) };
+              if (navigation) pageUrl = QC_ACCOUNT_URL + '#changed';
+            }
+            return session.post(method, params);
+          },
+          detach: async () => {
+            detached++;
+            await session.post('Runtime.releaseObjectGroup', { objectGroup: 'qianchuan-unknown-dialog' });
+          },
+        };
+      },
+    });
+    const button = (value, onCancel = fixture.bind(null)) => {
+      const onClick = fixture.bind(value);
+      first.onclick = fixture.ny;  // v2 callback 0, onClick is callback 1.
+      first.__reactProps$fixture = { onClick };
+      dom.body.onclick = fixture.other; // v2 callback 2
+      const root = { tag: 3, stateNode: {} };
+      root.stateNode.current = root;
+      const owner = { tag: 0, return: root, memoizedProps: { onCancel } };
+      const middle = { tag: 0, return: owner, memoizedProps: {
+        onClose: fixture.terminal, onDismiss: typeof value === 'function' && value !== onCancel ?
+          value : fixture.forward(null),
+      } };
+      const near = { tag: 0, return: middle, memoizedProps: { onClose: onClick } };
+      first.__reactFiber$fixture = { tag: 5, stateNode: first, memoizedProps: first.__reactProps$fixture, return: near };
+      // v2 traversal order onClose(1), onClose(3), onDismiss(4), ancestor onCancel(5).
+    };
+    const capture = async () => {
+      let binding;
+      await assert.rejects(() => ensureQianchuanAccountView(page, {}, VIEW_OPTS), err => {
+        assert.ok(err instanceof DataGuardError);
+        assert.match(err.reason, /安全判定（close-not-unique）/);
+        assert.doesNotMatch(err.reason, /private-fixture-token|private-inspector-error|closure-fixture\.js|fixture action/);
+        assert.ok(Buffer.byteLength(JSON.stringify({ kind: 'shop-read', reason: err.reason })) <= 16384);
+        binding = JSON.parse(/未知对话框绑定证据=(.+)：停止后续点击，未点击业务按钮$/.exec(err.reason)[1]);
+        return true;
+      });
+      assert.strictEqual(first.clickCount + second.clickCount + fixture.count() + calls.switchClicks, 0);
+      return binding;
+    };
+
+    button(fixture.forward(fixture.terminal));
+    const captured = await capture();
+    assert.strictEqual(captured.closureI.status, 'captured');
+    assert.deepStrictEqual(captured.closureI.binding.sameCallback, { 1: false, 3: false, 4: true, 5: false });
+    assert.deepStrictEqual(captured.closureI.inner.sameCallback, { 1: false, 3: true, 4: false, 5: false });
+    assert.strictEqual(captured.closureI.inner.sourceTruncated, true);
+    assert.strictEqual(captured.closureI.inner.source, hash(fixture.terminal.toString()).slice(0, 32));
+    assert.strictEqual(captured.closureI.inner.script.sha256, hash(script));
+    assert.strictEqual(captured.dom.nativeClick.limited, 'listener-limit');
+    assert.deepStrictEqual(captured.clickPropagation.fiber[0], [0, 1, null]);
+    assert.deepStrictEqual(captured.clickPropagation.native.entries.at(-1), ['window', 0, 2]);
+
+    const sameSourceDifferentObject = fixture.bind(null);
+    button(sameSourceDifferentObject, sameSourceDifferentObject);
+    const sameSource = (await capture()).closureI;
+    assert.strictEqual(sameSource.binding.source, '5f236bfaccb3140d21c0b2f502bfcf41');
+    assert.deepStrictEqual(sameSource.binding.sameCallback, { 1: false, 3: false, 4: false, 5: true });
+    assert.deepStrictEqual(sameSource.inner, { via: 'lexical-callee', type: 'null' });
+
+    button(fixture.terminal.bind(null));
+    const bound = (await capture()).closureI;
+    assert.strictEqual(bound.inner.via, 'bound-target');
+    assert.strictEqual(bound.inner.sameCallback[3], true);
+
+    button(null);
+    assert.deepStrictEqual((await capture()).closureI.binding, { type: 'null' });
+    button('private-fixture-token');
+    assert.deepStrictEqual((await capture()).closureI.binding, { type: 'other', valueType: 'string' });
+    unreadable = true;
+    assert.deepStrictEqual((await capture()).closureI, { status: 'unavailable', reason: 'cdp-closure-read-failed' });
+    unreadable = false;
+    drift = true;
+    assert.deepStrictEqual((await capture()).closureI, { status: 'unavailable', reason: 'snapshot-changed' });
+    drift = false;
+    button(null);
+    navigation = true;
+    assert.deepStrictEqual((await capture()).closureI, { status: 'unavailable', reason: 'snapshot-changed' });
+    assert.strictEqual(detached, 8);
+  } finally {
+    session.disconnect();
+  }
+});
+
+test('未知弹窗取证预算：保留六个回调摘要、HostRoot 身份及按钮绑定，零点击', async () => {
+  const dom = buildPopupDom({ rootClass: false, dialog: true, closes: 0, business: [] });
+  dom.wrap.attrs['aria-modal'] = 'true';
+  const first = dom.content.appendChild(new PopupNode('button', { type: 'button', 'aria-label': 'close' }));
+  first.appendChild(new PopupNode('span', { 'aria-label': 'close' }));
+  first.appendChild(new PopupNode('span', { 'aria-label': 'close' }));
+  const second = dom.content.appendChild(new PopupNode('button', { type: 'button' }, 'business'));
+  const hash = source => createHash('sha256').update(source).digest('hex').slice(0, 32);
+  const callbacks = Array.from({ length: 6 }, (_, i) =>
+    i === 0 ? () => true : vm.runInNewContext(`(function fn${i}() { ${'doWork();\n'.repeat(14000)} })`));
+  const keys = ['onClick', 'onClickCapture', 'onClose', 'onCancel', 'onDismiss', 'onOpenChange'];
+  const props = Object.fromEntries(keys.map((key, i) => [key, callbacks[i]]));
+  const root = { tag: 3, stateNode: {} };
+  root.stateNode.current = root;
+  let fiber = root;
+  for (let i = 0; i < 126; i += 1) {
+    fiber = { tag: 0, return: fiber, type: callbacks[0], memoizedProps: props };
+  }
+  first.__reactProps$fixture = props;
+  first.__reactFiber$fixture = { tag: 5, stateNode: first, memoizedProps: props, return: fiber };
+  dom.resources = Array.from({ length: 40 }, (_, i) => ({
+    initiatorType: 'script', name: `https://example.invalid/${i}.js?token=private-query`,
+  }));
+  const { popup } = await runViewProbe(dom, { click: true, tag: 'recheck' });
+  const binding = popup.unknownDialogBinding;
+  assert.strictEqual(popup.reason, 'close-not-unique');
+  assert.strictEqual(popup.clicked, false);
+  assert.strictEqual(binding.status, 'captured');
+  assert.strictEqual(binding.dom.buttonToRoot[0].react.onClick, 0);
+  assert.strictEqual(binding.react.termination, 'host-root');
+  assert.strictEqual(binding.react.rootCurrentIdentity, 'same-fiber');
+  assert.strictEqual(binding.react.tailKinds.at(-1), 3);
+  assert.strictEqual(binding.react.buttonToRoot.length + binding.react.tailKinds.length, 128);
+  assert.strictEqual(binding.callbacks[0].sourcePrefix, callbacks[0].toString());
+  assert.strictEqual(binding.callbacks[0].sourceTruncated, false);
+  for (const [id, callback] of callbacks.entries()) {
+    const source = callback.toString();
+    const record = binding.callbacks[id];
+    assert.strictEqual(record.sourceLength, source.length);
+    assert.strictEqual(record.source, hash(source));
+    assert.ok(source.startsWith(record.sourcePrefix));
+    assert.strictEqual(record.sourceTruncated, id !== 0);
+  }
+  const serialized = JSON.stringify(binding);
+  assert.doesNotMatch(serialized, /private-query|example\.invalid/);
+  assert.ok(Buffer.byteLength(JSON.stringify(serialized)) <= 13824);
+  assert.strictEqual(first.clickCount + second.clickCount, 0);
+  fiber.return = fiber;
+  const cycled = await runViewProbe(dom, {});
+  assert.strictEqual(cycled.popup.unknownDialogBinding.react.termination, 'return-cycle');
+});
+
+test('关闭复核时独立副本恢复显示 → DataGuardError 记录候选总数和可见数，零点击', async () => {
+  const live = buildPopupDom({ dialog: true });
+  const dormant = addDormantPopup(live.body);
+  const { page, calls } = makeAccountViewStub();
+  const originalEvaluate = page.evaluate;
+  page.evaluate = async (fn, arg) => {
+    if (fn !== readQianchuanAccountViewInPage) return originalEvaluate(fn, arg);
+    if (arg.click) {
+      dormant.host.attrs.display = 'block';
+      dormant.closes[0].visible = true;
+    }
+    return runViewProbe(live, arg);
+  };
+  await assert.rejects(() => ensureQianchuanAccountView(page, {}, VIEW_OPTS),
+    err => err instanceof DataGuardError &&
+      /关闭未执行（close-not-unique），关闭按钮总数=2、可见=2、display:none 隐藏=0/.test(err.message));
+  assert.strictEqual(live.closes[0].clickCount, 0);
+  assert.strictEqual(dormant.closes[0].clickCount, 0);
+  assert.strictEqual(calls.switchClicks, 0);
 });
 
 test('弹窗安全判定：危险文本/额外控件/表单内关闭/第三个业务按钮 → 一律拒绝', () => {
@@ -1141,4 +1910,94 @@ test('空店名 + accountContent=true → 缺少目标店铺名，不得成功�
   );
   assert.strictEqual(calls.switchClicks, 0);
   assert.strictEqual(calls.businessClicks, 0);
+});
+
+test('敏姐零候选：账户卡晚到，仍需两次完整快照才进入同日订单核验', async () => {
+  const f = blockedCostFixture();
+  const card = f.cards[0];
+  f.dom.body.children.splice(f.dom.body.children.indexOf(card), 1);
+  f.target.waitForTimeout = async ms => {
+    if (ms === 500 && f.calls.probes === 1) f.dom.body.appendChild(card);
+  };
+  const { WholeShopCloseCoordinator } = require('../src/engine/close-coordinator');
+  const coord = new WholeShopCloseCoordinator({
+    now: NOW, config: { execution: { realMode: true }, monitor: { snapshotMaxAgeMinutes: 30 } },
+    reader: {
+      readCostSummary: f.read,
+      readOrderSummary: async () => ({ shopId: f.shopCfg.id, source: 'promo-page',
+        businessDate: '2026-09-13', fetchedAt: new Date(NOW()).toISOString(), valueCount: 2 }),
+    },
+  });
+  const data = await coord.readAndEvaluate({ ...f.shopCfg, thresholdCents: 1000 });
+  assert.equal(data.ok, true);
+  assert.equal(data.cost.valueCents, 1645);
+  assert.equal(data.orders.valueCount, 2);
+  assert.equal(data.cost.introOverlay.final.dismissed, false);
+  assert.equal(f.calls.probes, 3);
+  f.check();
+});
+
+for (const mode of ['持续缺卡', '等待时导航', '等待时变店铺视图', '第二轮缺卡']) {
+  test('敏姐零候选：' + mode + '，有限探测后拒绝且不点击', async () => {
+    const f = blockedCostFixture();
+    const remove = () => f.dom.body.children.splice(f.dom.body.children.indexOf(f.cards[0]), 1);
+    if (mode !== '第二轮缺卡') remove();
+    f.target.waitForTimeout = async ms => {
+      if (!f.calls.probes) return;
+      if (mode === '等待时导航') f.target.navigate();
+      if (mode === '等待时变店铺视图') f.add('title', '店铺视图：敏姐女装定制');
+      if (mode === '第二轮缺卡' && ms === 250) remove();
+    };
+    await assert.rejects(f.read(), /close-not-unique.*费用只读=/);
+    assert.equal(f.calls.probes, mode === '持续缺卡' ? 7 : mode === '等待时导航' ? 1 : 2);
+    f.check();
+  });
+}
+
+for (const mode of ['自行消失', '持续', '重现', '换号', '同址导航', '末次才消失', '其他店', '登录', '缺卡']) {
+  test('敏姐发布零候选：' + mode, async () => {
+    const f = blockedCostFixture();
+    const buttons = popupQueryAll(f.dom.wrap, 'button');
+    if (mode === '其他店') f.shopCfg.id = f.shopCfg.name = '其他店';
+    let waits = 0;
+    const sleep = async ms => {
+      assert.equal(ms, 500);
+      waits++;
+      if (mode === '持续' || (mode === '末次才消失' && waits < 6)) return;
+      f.dom.wrap.visible = mode === '重现' && waits === 2;
+      if (mode === '同址导航') f.target.navigate();
+      if (mode === '换号') f.header.ownText = 'ID：12345678';
+      if (mode === '登录') f.add('login', '登录').tagName = 'BUTTON';
+      if (mode === '缺卡') f.cards[0].visible = false;
+    };
+    const open = ensureQianchuanAccountView(f.target, f.shopCfg, { waitForMinjieDialogExit: true, sleep });
+    if (mode === '自行消失') {
+      assert.deepEqual(await open, { switched: false });
+      assert.equal(waits, 2);
+    } else {
+      await assert.rejects(open, /close-not-unique|登录/);
+      assert.equal(waits, mode === '其他店' ? 0 : ['持续', '末次才消失'].includes(mode) ? 6 : mode === '重现' ? 2 : 1);
+    }
+    assert.equal(f.calls.unexpected, 0);
+    assert.equal(f.target.navigate, null);
+    assert.deepEqual(buttons.map(b => b.clickCount), [0, 0]);
+  });
+}
+
+test('敏姐发布：真实账户发现入口只向该店传递等待选项，仍须通过实时身份核验', async () => {
+  const { discoverShopAccountByLiveSession } = require('../plan-publisher/run-plans.cjs');
+  for (const id of ['敏姐女装定制', '其他店']) {
+    const f = blockedCostFixture();
+    let seen;
+    const result = await discoverShopAccountByLiveSession({ id, name: id }, {}, {
+      projectRoot: __dirname, readers: {}, loginCfg: {}, readAccountInPage() {},
+      openShop: async opts => {
+        seen = opts.waitForMinjieDialogExit;
+        await ensureQianchuanAccountView(f.target, opts.shopCfg, { ...opts, sleep: async () => { f.dom.wrap.visible = false; } });
+        return { target: { evaluate: async () => ({ accountId: '' }) } };
+      },
+    });
+    assert.strictEqual(seen, id === '其他店' ? undefined : true);
+    assert.match(result.error, id === '其他店' ? /close-not-unique/ : /discovery-identity-unverified/);
+  }
 });

@@ -303,3 +303,60 @@ test('新 UI 删除零点击：批量栏"删除"项永不点击（暂停流程�
   assert.strictEqual(state.clickLog.filter((c) => c.type === 'delete').length, 0, '删除项零点击');
   assert.ok(state.clickLog.every((c) => c.type === 'pause'), `只允许批量暂停点击，实际：${JSON.stringify(state.clickLog.map((c) => c.type))}`);
 });
+
+test('计划分页：201 条按 100/100/1 读取，回首页和刷新后仍为 100 条', async t => {
+  const page = await loadPage({ plans: { '全店托管': [], '商品自选': ZIXUAN(201) } });
+  t.after(() => page.close());
+  const c = mkController();
+  const args = { page, tab: '商品自选' };
+  await c.switchView(args);
+  await c.preparePlanList(args);
+  const ids = new Set();
+  for (let n = 1; n <= 3; n++) {
+    const { rows, pagination: p } = await c.readView(args);
+    assert.equal(Number(p.activePage), n);
+    assert.equal(Number(p.pageSize), 100);
+    assert.equal(rows.rows.length, n === 3 ? 1 : 100);
+    rows.rows.forEach(r => ids.add(r.id));
+    assert.equal((await c.clickNextPage(args)).clicked, n !== 3);
+  }
+  assert.equal(ids.size, 201);
+  assert.equal(Number((await c.ensureFirstPage(args)).activePage), 1);
+  assert.equal((await c.refreshView(args)).pageSize, '100');
+  assert.equal((await c.readView(args)).rows.rows.length, 100);
+});
+
+test('计划分页：空点、跳页、旧行或总数变化均不得继续操作', async t => {
+  const page = await loadPage({ plans: { '全店托管': [], '商品自选': ZIXUAN(201) } });
+  t.after(() => page.close());
+  const c = createChengfangController({ tabWaitMs: 10, paginationTimeoutMs: 480 });
+  const args = { page, tab: '商品自选' };
+  for (const mode of ['noop','skip','stale','total']) {
+    await c.switchView(args);
+    await c.preparePlanList(args);
+    await page.evaluate(mode => {
+      const next = document.querySelector('#nextp');
+      const move = next.onclick;
+      next.onclick = () => {
+        const body = document.querySelector('#list').innerHTML;
+        if (mode === 'noop') return;
+        if (mode === 'skip') window.__CF.page++;
+        if (mode === 'total') window.__CF.plans['商品自选'].pop();
+        move();
+        if (mode === 'stale') document.querySelector('#list').innerHTML = body;
+      };
+    }, mode);
+    await assert.rejects(c.clickNextPage(args), /分页核验失败/, mode);
+  }
+  assert.equal((await page.evaluate(() => window.__CF.clickLog)).length, 0);
+});
+
+test('计划分页：全店托管第 101 条为唯一开启计划，预演只定位第二页目标', async () => {
+  const managed = ZIXUAN(101).map((p, i) => ({ ...p, checked: i === 100 }));
+  const { result, realClicks } = await runPause({
+    fixture: { plans: { '全店托管': managed, '商品自选': [] } },
+    dryRun: true,
+  });
+  assert.deepEqual(result.targets.map(t => t.planId), [managed[100].id], result.confirmReason);
+  assert.deepEqual(realClicks, []);
+});

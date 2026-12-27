@@ -1,5 +1,5 @@
 'use strict';
-const { createPlanPager } = require('./plan-pagination');
+const { createPlanPager, isHundred } = require('./plan-pagination');
 
 /**
  * 乘方只读读取与暂停原语 v1（覆盖范围：乘方 = 全店托管 + 商品自选）。
@@ -197,22 +197,7 @@ async function retainChengfangPageForManualReview({ context, target, shopCfg, lo
     });
     const page = await reviewContext.newPage();
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    // The original page can be covered by a first-visit overlay before its header
-    // identity renders.  The freshly opened review page is still built from the
-    // exact same in-memory storageState and URL, so take one more strict header
-    // observation here.  This does not infer identity from the URL or shop config:
-    // only one visible account id, with no login control, may fill the missing
-    // frozen value.  Without that positive evidence the existing fail-closed
-    // recovery guard remains unchanged.
-    if (frozenAccountId == null && typeof page.evaluate === 'function') {
-      try {
-        const reviewObs = await page.evaluate(probeQianchuanHeaderIdentityInPage);
-        if (reviewObs && reviewObs.unique === true && reviewObs.loginVisible !== true
-          && typeof reviewObs.accountId === 'string' && /^\d{8,20}$/.test(reviewObs.accountId)) {
-          frozenAccountId = reviewObs.accountId;
-        }
-      } catch (_) { /* keep null: recovery must remain blocked without proof */ }
-    }
+    // 新窗口只能复核原账户，不能同时充当原始身份来源和验证方。
     if (typeof page.bringToFront === 'function') await page.bringToFront();
     const held = { browser, page, context: reviewContext, frozenAccountId, cookieSession: reviewCookieSession };
     manualReviewSessions.set(key, held);
@@ -261,7 +246,7 @@ async function holdOnMissingChengfangControl(error, session) {
  * 业务动作 clickBatchPause / clickBatchEnable / clickRowSwitch / setRowCheckbox /
  * selectAllInPage 永远不在恢复集合内。
  */
-const IDEMPOTENT_READ_ONLY_METHODS = new Set(['switchView', 'switchPageSize', 'ensureFirstPage']);
+const IDEMPOTENT_READ_ONLY_METHODS = new Set(['switchView', 'preparePlanList', 'switchPageSize', 'ensureFirstPage']);
 const PROOF_REQUIRED_READ_ONLY_METHODS = new Set(['clickNextPage']);
 
 /** 只读页码快照（供导航类动作证明是否已生效；失败返回 null，按不可重试处理）。 */
@@ -274,7 +259,7 @@ async function readChengfangRecoveryPageState(page) {
 }
 
 function watchChengfangControlsForManualReview(controller, session) {
-  const methods = ['switchView', 'refreshView', 'switchPageSize', 'selectAllInPage',
+  const methods = ['switchView', 'refreshView', 'preparePlanList', 'switchPageSize', 'selectAllInPage',
     'clickBatchPause', 'clickBatchEnable', 'clickRowSwitch', 'setRowCheckbox',
     'clickNextPage', 'ensureFirstPage'];
   for (const name of methods) {
@@ -329,12 +314,13 @@ function watchChengfangControlsForManualReview(controller, session) {
  *  - 2026-10-18 F1 有界重读：只读探针遭遇**短暂导航**（Execution context destroyed 等）
  *    或已知浮窗 root 的关闭控件**尚未就绪**（no-control）时，在总预算（默认 ≤3 秒、
  *    次数上限）内等待并重读；每次重读走完整探针（重新核验可信 URL/唯一控件）后才可能
- *    进入既有点击路径。未知/多义/危险阻断（blocked/untrusted）绝不重读、立即零点击返回；
+ *    进入既有点击路径。已识别的加载遮罩也可有界重读；其余阻断（blocked/untrusted）立即零点击返回；
  *    预算耗尽仍 no-control → 如实阻断，不扩大选择器、不点业务 CTA。
  * @returns {Promise<{dismissed:boolean, state:string, action?:string|null, reason?:string}>}
  */
 async function dismissKnownChengfangOverlays({ page, audit, shopId, maxRounds = 2, gapMs = 250,
-  transientBudgetMs = 3000, transientGapMs = 300, maxTransientRereads = 10 }) {
+  transientBudgetMs = 3000, transientGapMs = 300, maxTransientRereads = 10,
+  auroraTabDeadline = null, auroraBudgetMs = 3000 }) {
   const emit = (action, result, reason, extra) => {
     if (typeof audit !== 'function') return;
     try { audit({ kind: 'chengfang-overlay', shopId: shopId || null, action, result, reason: reason || null, ...(extra || {}) }); } catch (_) { /* 审计失败不影响结果 */ }
@@ -346,15 +332,30 @@ async function dismissKnownChengfangOverlays({ page, audit, shopId, maxRounds = 
     if (typeof page.waitForTimeout === 'function') { try { await page.waitForTimeout(ms); return; } catch (_) { /* 落到本地等待 */ } }
     await new Promise((r) => setTimeout(r, ms));
   };
-  // 有界重读：仅针对「短暂导航销毁执行上下文」与「已知 root 控件尚未就绪」两类瞬态。
+  // 导航、控件未就绪和已识别的加载遮罩共用同一重读预算。
   const NAVIGATING_RE = /Execution context was destroyed|navigation|navigating/i;
   let transientRereads = 0;
   let transientDeadline = null;
+  let auroraExtensionRereads = 0;
+  let auroraExtensionDeadline = null;
   const transientWait = async (kind, detail) => {
-    if (transientRereads >= maxTransientRereads) return false;
     const now = Date.now();
     if (transientDeadline === null) transientDeadline = now + Math.max(0, transientBudgetMs);
-    if (now >= transientDeadline) return false;
+    if (transientRereads >= maxTransientRereads || now >= transientDeadline) {
+      // 只读打开的子标签等待允许给单一空壳 Aurora 遮罩一次额外预算。
+      const extraLimit = Math.ceil(auroraBudgetMs / Math.max(1, transientGapMs));
+      if (kind !== 'aurora-qc-loading-mask' || auroraTabDeadline === null
+          || auroraExtensionRereads >= extraLimit) return false;
+      auroraExtensionDeadline ??= Math.min(auroraTabDeadline, now + auroraBudgetMs);
+      if (now >= auroraExtensionDeadline) return false;
+      auroraExtensionRereads += 1;
+      emit('probe', 'transient-extension-reread', detail, {
+        reread: auroraExtensionRereads, maxRereads: extraLimit,
+        remainingMs: auroraExtensionDeadline - now,
+      });
+      await wait(Math.min(transientGapMs, auroraExtensionDeadline - now));
+      return true;
+    }
     transientRereads += 1;
     emit('probe', 'transient-reread', `${kind}（有界重读 ${transientRereads}/${maxTransientRereads}，预算 ${transientBudgetMs}ms）：${detail}`);
     await wait(Math.min(transientGapMs, Math.max(50, transientDeadline - now)));
@@ -369,6 +370,8 @@ async function dismissKnownChengfangOverlays({ page, audit, shopId, maxRounds = 
         // aurora-qc-loading-mask-transient-20261101: 空壳 aurora-qc-loading-mask → 有界全量重探测（零点击）
         if (p && p.state === 'transient' && p.kind === 'aurora-qc-loading-mask'
             && await transientWait('aurora-qc-loading-mask', '空壳 aurora-qc-loading-mask（可等待瞬态，零点击）')) continue;
+        if (p && p.state === 'transient' && p.kind === 'chengfang-loading-mask-pair'
+            && await transientWait('unknown-overlay:2', '乘方双加载遮罩（零点击）')) continue;
         return { probe: p };
       } catch (e) {
         const msg = String((e && e.message) || e);
@@ -408,6 +411,12 @@ async function dismissKnownChengfangOverlays({ page, audit, shopId, maxRounds = 
     }
     // aurora-qc-loading-mask-transient-20261101: 有界重读耗尽后仍瞬态 → blocked（不放行、不点击、不永久白名单）
     if (probe.state === 'transient') {
+      if (probe.kind === 'chengfang-loading-mask-pair') {
+        const reason = 'unknown-overlay:2';
+        const extra = blockedExtra(probe);
+        emit('probe', 'blocked', reason, extra);
+        return { dismissed: false, state: 'blocked', reason, ...(extra || {}) };
+      }
       const reason = 'unknown-overlay:1';
       const extra = blockedExtra(probe);
       emit(
@@ -424,6 +433,9 @@ async function dismissKnownChengfangOverlays({ page, audit, shopId, maxRounds = 
       return { dismissed: false, state: 'no-control', reason: '已知浮窗缺少唯一点击控件，零点击' };
     }
     if (probe.state === 'none') {
+      if (auroraExtensionRereads > 0) {
+        emit('probe', 'transient-extension-cleared', '追加重读确认当前无浮窗', { rereads: auroraExtensionRereads });
+      }
       return { dismissed: round > 0, state: 'none', action: null };
     }
     // dismissable：点击容器内唯一控件（页面内会再校验一次，避免 TOCTOU）
@@ -2015,6 +2027,10 @@ function handleChengfangOverlayInPage(options) {
     && classTokens(foreign[0]).indexOf('tools-vmok-plugin-popup__mask') !== -1
     && isEmptyMaskShell(foreign[0]);
   if (foreign.length > 0 && !transientAuroraLoading && !isOrphanVmokMask) {
+    const canWaitForLoadingPair = !wantClick && !(options && options.requirePanelGone)
+      && /^\/(?:overall-prom|uni-prom\/overall)\/?$/.test(out.path)
+      && !dangerText && out.blockers.length === 0 && known.length === 0 && panelCandidates.length === 0
+      && foreign.length === 2 && dialogCands.length === 2;
     out.blockers.push(`unknown-overlay:${foreign.length}`);
     // coexistDiag-20261116（S2）: blocked 探针共存诊断。unknownDiag 只含 foreign，无法裁决
     // 「弹窗本体（introRoots/guideRoots/侧栏候选/危险文本）+ 空壳遮罩」这一并存形态，故并列输出
@@ -2114,6 +2130,25 @@ function handleChengfangOverlayInPage(options) {
       }
       return diag;
     });
+    // 现场双遮罩可有界重读，超时仍保留两条候选诊断。
+    if (canWaitForLoadingPair) {
+      const statusIndex = foreign.findIndex((el) => classTokens(el).includes('mask-jRoEBM'));
+      if (statusIndex !== -1 && isExactEmptyAuroraQcLoadingMask(foreign[1 - statusIndex])) {
+        const mask = foreign[statusIndex];
+        const diag = out.unknownDiag[statusIndex];
+        const child = diag.children && diag.children[0];
+        if (!diag.incomplete && !diag.scanTruncated && diag.tag === 'div' && !diag.role
+            && diag.directChildren === 1 && diag.rawChars === 0 && diag.visibleCloseControls === 0
+            && child && child.visible && child.tag === 'div' && child.role === 'status'
+            && classTokens(mask.children[0]).includes('content-ZvQzrS')
+            && !mask.querySelector('button, a, input, select, textarea, iframe, [role="button"], '
+              + '[tabindex], [contenteditable], [onclick]')) {
+          out.state = 'transient';
+          out.kind = 'chengfang-loading-mask-pair';
+          return out;
+        }
+      }
+    }
   }
   if (introRoots.length > 1) out.blockers.push(`multiple-intro:${introRoots.length}`);
   if (guideRoots.length > 1) out.blockers.push(`multiple-guide:${guideRoots.length}`);
@@ -2579,6 +2614,19 @@ function chengfangCheckpointVerifyArgs(cookieSession) {
     : {};
 }
 
+function findOverallNavigationInPage(click) {
+  if (location.origin !== 'https://qianchuan.jinritemai.com' || location.pathname !== '/home') return false;
+  const links = [...document.querySelectorAll('[data-e2e$="_navigatormenu_overall"]')].filter(el => {
+    const box = el.getBoundingClientRect();
+    const css = getComputedStyle(el);
+    return box.width > 0 && box.height > 0 && css.visibility !== 'hidden' && css.display !== 'none' &&
+      css.opacity !== '0' && css.pointerEvents !== 'none' && (el.innerText || '').trim() === '乘方';
+  });
+  if (links.length !== 1) return false;
+  if (click) links[0].click();
+  return true;
+}
+
 async function openChengfangShop(p) {
   const audit = typeof p.audit === 'function' ? p.audit : () => {};
   if (hasChengfangManualReview(p.shopCfg)) {
@@ -2734,19 +2782,67 @@ async function openChengfangShop(p) {
     }
     let st = null;
     let readOnlyEmpty = null;
+    let directAccount = null;
+    // Only the publisher supplies this callback. Never infer an account from a URL.
+    const recoverHome = async () => {
+      if (p.readOnlyStatus !== true || typeof p.publisherManagementUrl !== 'function') return false;
+      const home = new URL(target.url());
+      if (home.origin !== 'https://qianchuan.jinritemai.com' || home.pathname !== '/home') return false;
+      const account = String(p.shopCfg.accountId || '');
+      if (!/^[0-9]{8,20}$/.test(account)) return false;
+      const overlay = await target.evaluate(handleChengfangOverlayInPage, { click:false });
+      if (!overlay?.trusted || overlay.state !== 'none') throw new DataGuardError('乘方导航恢复前页面被遮挡，停止自动操作');
+      const header = await target.evaluate(probeQianchuanHeaderIdentityInPage);
+      if (!header?.unique || header.loginVisible !== false || header.accountId !== account ||
+          (emptyAccountId && emptyAccountId !== account) || target.url() !== home.href)
+        throw new DataGuardError('乘方导航恢复前账户身份不一致或未确认');
+      const url = p.publisherManagementUrl();
+      if (p.cancelToken?.cancelled || url !== 'https://qianchuan.jinritemai.com/overall-prom?aavid=' + account + '&campaignType=1')
+        throw new DataGuardError('乘方导航恢复已取消，发布条件变化');
+      directAccount = account;
+      if (emptyObserver) emptyObserver.dispose();
+      emptyAccountId = account;
+      emptyObserver = observeChengfangEmptyScope(target, account);
+      await target.goto(url, {waitUntil:'domcontentloaded', timeout:25000});
+      if (!isTrustedChengfangUrl(target.url())) throw new DataGuardError('乘方管理页直达未成功，停止发布');
+      st = await target.evaluate(readChengfangAccountInPage);
+      return true;
+    };
     for (let attempt = 0; attempt < 2; attempt++) {
       if (emptyObserver) emptyObserver.dispose();
       if (emptyAccountId) emptyObserver = observeChengfangEmptyScope(target, emptyAccountId);
-      await target.evaluate(() => {
-        const el = [...document.querySelectorAll('[data-e2e]')].find((e) => /navigatormenu_overall/.test(e.getAttribute('data-e2e') || ''));
-        if (el) el.click();
-      }).catch(() => {});
+      // 首页可能先挂载骨架或移除旧版入口。只等待唯一的可见“乘方”入口。
+      if (p.readOnlyStatus === true || p.pauseNavigation === true) {
+        if (isTrustedChengfangUrl(target.url())) {
+          st = await target.evaluate(readChengfangAccountInPage);
+          break;
+        }
+        const ready = await target.waitForFunction(findOverallNavigationInPage, false,
+          { timeout: 12000, polling: 300 }).then(() => true, () => false);
+        if (!ready) {
+          if (isTrustedChengfangUrl(target.url())) {
+            st = await target.evaluate(readChengfangAccountInPage);
+            break;
+          }
+          if (await recoverHome()) break;
+          throw new DataGuardError('千川首页未找到唯一可见的乘方导航，未进入计划清单');
+        }
+        if (p.cancelToken?.cancelled) throw new DataGuardError('乘方导航已取消');
+        const clicked = await target.evaluate(findOverallNavigationInPage, true).catch(() => false);
+        if (!clicked) throw new DataGuardError('乘方导航已变化，未进入计划清单');
+      } else {
+        await target.evaluate(() => {
+          const el = [...document.querySelectorAll('[data-e2e]')].find((e) => /navigatormenu_overall/.test(e.getAttribute('data-e2e') || ''));
+          if (el) el.click();
+        }).catch(() => {});
+      }
       await target.waitForTimeout(9000);
-      await target.waitForFunction(() => /\/(uni-prom\/overall|overall-prom)(?:[/?#]|$)/i.test(location.href), { timeout: 20000 }).catch(() => {});
+      await target.waitForFunction(() => /\/(uni-prom\/overall|overall-prom)(?:[/?#]|$)/i.test(location.href), null, { timeout: 20000 }).catch(() => {});
       st = await target.evaluate(readChengfangAccountInPage);
-      if (st && CHENGFANG_URL_RE.test(st.url)) break;
+      if (st && isTrustedChengfangUrl(st.url)) break;
+      if (await recoverHome()) break;
     }
-    if (!st || !CHENGFANG_URL_RE.test(st.url)) {
+    if (!st || !isTrustedChengfangUrl(st.url)) {
       throw new DataGuardError(`导航"乘方"未到达管理页（当前 ${st ? maskUrlQueries(st.url).slice(0, 80) : '未知'}）`);
     }
     const readOnlyTabDeadline = p.readOnlyStatus === true && emptyObserver ? Date.now() + 55000 : null;
@@ -2787,6 +2883,8 @@ async function openChengfangShop(p) {
       // 已到达乘方管理页，探针必须可信且安全；未知/危险/未消失即阻断，不继续 tab 导航。
       tabOverlay = await dismissKnownChengfangOverlays({
         page: target, audit, shopId: p.shopCfg && p.shopCfg.id, maxRounds: 1,
+        auroraTabDeadline: p.readOnlyStatus === true ? (readOnlyTabDeadline ?? deadlineTab) : null,
+        auroraBudgetMs: readOnlyTabDeadline === null ? 3000 : 12000,
       });
       // 管理页快照可能早于迟到导航；不可信期间只消耗现有等待预算，不导航。
       if (tabOverlay.state === 'untrusted') {
@@ -2805,6 +2903,8 @@ async function openChengfangShop(p) {
       while (Date.now() < deadline) {
         tabOverlay = await dismissKnownChengfangOverlays({
           page: target, audit, shopId: p.shopCfg && p.shopCfg.id, maxRounds: 1,
+          auroraTabDeadline: p.readOnlyStatus === true ? deadline : null,
+          auroraBudgetMs: readOnlyTabDeadline === null ? 3000 : 12000,
         });
         if (tabOverlay.state === 'untrusted') {
           await target.waitForTimeout(Math.max(0, Math.min(2000, deadline - Date.now())));
@@ -2828,6 +2928,14 @@ async function openChengfangShop(p) {
       page: target, audit, shopId: p.shopCfg && p.shopCfg.id, maxRounds: 1,
     });
     assertChengfangOverlaySafe(readyOverlay, { phase: '子标签就绪后', allowUntrusted: false });
+    if (directAccount) {
+      const header = await target.evaluate(probeQianchuanHeaderIdentityInPage);
+      if (!isTrustedChengfangUrl(target.url()) || !header?.unique || header.loginVisible !== false ||
+          header.accountId !== directAccount || String(st.accountId) !== directAccount || !st.hasSubTabs)
+        throw new DataGuardError('乘方管理页直达后账户身份或计划范围未确认，停止发布');
+      if (p.cancelToken?.cancelled || !p.publisherManagementUrl())
+        throw new DataGuardError('乘方管理页已打开，发布条件变化，停止发布');
+    }
     // R58 会话检查点（manager-ready 返回）：到达乘方管理页并见到子标签后，再以
     // 当前时刻正证据持久化一次刷新 Cookie；跳过/失败不改写本次成功结果。
     let cookieCheckpoint;
@@ -2887,10 +2995,13 @@ function createChengfangController(p) {
   // 要求：定位/弹窗检测等最后一次异步页面检查完成之后、DOM click 派发之前执行；
   // 抛错 → 控制器不派发点击（零点击停止）。
   let beforeDispatch = p.beforeDispatch || null;
-  const fireBeforeDispatch = async ({ page }) => {
+  const fireBeforeDispatch = async ({ page, stage='click', enabling=false }) => {
+    if (enabling && p.requirePermit && !beforeDispatch) throw new DataGuardError('缺少开启门禁');
     if (!beforeDispatch) return;
     try {
-      await beforeDispatch({ page });
+      const permit = await beforeDispatch({ page, stage });
+      if(enabling && p.requirePermit && !require('../engine/enable-flight').isPermit(permit))
+        throw new DataGuardError('未登记开启请求');
     } catch (e) {
       throw new DataGuardError(`点击前最终检查拦截：${e.reason || e.message}`);
     }
@@ -2958,7 +3069,7 @@ function createChengfangController(p) {
       throw new DataGuardError(`确认弹窗"确定"候选数为 ${dlg.okCandidateCount}（要求恰好 1 个），停止提交`);
     }
     // 提交前再次执行最终门禁：停止/跨日/许可关闭 → 不点确定（避免"点了暂停按钮后却在此刻被停"）
-    await fireBeforeDispatch({ page });
+    await fireBeforeDispatch({ page,stage:'confirm',enabling:expectedAction==='batch_enable'||expectedAction==='shop_enable' });
     const r = await page.evaluate(clickChengfangConfirmOkInPage, { action: expectedAction, expectedCount }).catch((e) => ({ ok: false, reason: String(e) }));
     if (!r || r.ok !== true) {
       throw new DataGuardError(`确认弹窗提交失败：${(r && r.reason) || '未点击确定'}`);
@@ -2969,7 +3080,7 @@ function createChengfangController(p) {
 
   const pager = createPlanPager({
     sleep,
-    timeoutMs: p.paginationTimeoutMs,
+    timeoutMs: p.paginationTimeoutMs ?? 20000,
     read: async page => {
       const [pagination, data] = await Promise.all([
         page.evaluate(collectChengfangPaginationInPage), page.evaluate(collectChengfangRowsInPage),
@@ -3067,47 +3178,17 @@ function createChengfangController(p) {
       }
       if (!hasSubTabs) throw new DataGuardError('刷新后未能恢复商品计划视图，拒绝用商品视图数据冒充计划清单');
       await this.switchView({ page, tab });
-      // reload 后回到默认每页 10 条：目标清单会跨页，必须重新置 100条/页（与扫描口径一致）
-      let pageSize = null;
-      try {
-        const pag = await page.evaluate(collectChengfangPaginationInPage);
-        pageSize = pag && pag.pageSize ? String(pag.pageSize) : null;
-        if (pageSize && !pageSize.includes('100')) {
-          await this.switchPageSize({ page, size: '100条/页' });
-          const after = await page.evaluate(collectChengfangPaginationInPage);
-          pageSize = after && after.pageSize ? String(after.pageSize) : pageSize;
-        }
-      } catch (e) {
-        return { refreshed: true, ui: 'aurora', pageSize, warning: `刷新后重设每页条数未成功：${e.reason || e.message}` };
-      }
-      return { refreshed: true, ui: 'aurora', pageSize };
+      const pag = await pager.start(page, tab);
+      return { refreshed: true, ui: 'aurora', pageSize: pag?.pageSize ?? null, planListReady: true };
     },
 
     async preparePlanList({ page, tab }) {
       return pager.start(page, tab);
     },
 
-    async advancePlanList({ page }) {
-      return pager.advance(page);
-    },
-
     async switchPageSize({ page, size }) {
-      const opened = await page.evaluate(openChengfangPageSizeSelectInPage).catch((e) => ({ error: String(e) }));
-      if (!opened || opened.opened !== true) {
-        throw new DataGuardError(`打开每页条数下拉失败：${(opened && opened.reason) || '控件未找到'}`);
-      }
-      await sleep(1500);
-      const picked = await page.evaluate((s) => {
-        const opts = [...document.querySelectorAll('.ovui-option, .aurora-qc-select-item-option, .aurora-qc-select-item')];
-        const target = opts.find((o) => (o.textContent || '').replace(/\s+/g, '').includes(s));
-        if (!target) return { picked: false, available: opts.map((o) => (o.textContent || '').trim()).slice(0, 10) };
-        target.click();
-        return { picked: true };
-      }, size).catch((e) => ({ error: String(e) }));
-      if (!picked || picked.picked !== true) {
-        throw new DataGuardError(`选择"${size}"失败：${(picked && picked.available) ? `可用选项 ${picked.available.join('/')}` : (picked && picked.reason) || '选项未找到'}`);
-      }
-      await sleep(loadWaitMs);
+      if (!isHundred(size)) throw new DataGuardError('计划列表要求每页 100 条');
+      return pager.start(page);
     },
 
     async selectAllInPage({ page }) {
@@ -3212,7 +3293,7 @@ function createChengfangController(p) {
         throw new DataGuardError(`批量"开启"按钮无法唯一定位，零点击：${(found && found.reason) || '定位失败'}`);
       }
       // 最终检查（贴近点击）：最后一次页面检查（定位/弹窗检测）完成后、DOM 点击派发前。
-      await fireBeforeDispatch({ page });
+      await fireBeforeDispatch({ page,enabling:true });
       // 二次定位并点击（与 findChengfangBatchEnableButtonInPage 同一严格条件），结果回传核验
       const clicked = await page.evaluate(() => {
         const bars = document.querySelectorAll('.oc-promotion-batch-operation-bar, .batch-action-bar, .aurora-qc-promotion-batch-operation-bar');
@@ -3290,7 +3371,7 @@ function createChengfangController(p) {
       }
       // 最终检查（贴近点击）：定位完成后、DOM 点击派发前。
       // 停止/时段/跨日/当前许可或账户身份变化 → 抛 DataGuardError，不派发点击。
-      await fireBeforeDispatch({ page });
+      await fireBeforeDispatch({ page,enabling:expectAction!=='shop_disable' });
       const r = await page.evaluate(clickChengfangRowSwitchByPlanId, planId).catch((e) => ({ error: String(e) }));
       if (!r || r.ok !== true) {
         throw new DataGuardError(`点击计划 ${planId} 行内开关失败（二次定位不一致）：${(r && r.reason) || '定位失败'}`);
@@ -3313,10 +3394,7 @@ function createChengfangController(p) {
     },
 
     async clickNextPage({ page }) {
-      const r = await page.evaluate(clickChengfangNextPageInPage).catch((e) => ({ error: String(e) }));
-      if (!r || r.clicked !== true) return r;
-      await sleep(loadWaitMs);
-      return { clicked: true };
+      return pager.advance(page);
     },
 
     /**
@@ -3346,9 +3424,8 @@ function createChengfangController(p) {
     },
 
     /** 回到第一页（全量回读扫描起点；只读分页导航）。 */
-    async ensureFirstPage({ page }) {
-      const r = await page.evaluate(clickChengfangFirstPageInPage).catch((e) => ({ error: String(e) }));
-      if (r && r.clicked === true) await sleep(loadWaitMs);
+    async ensureFirstPage({ page, tab }) {
+      return pager.start(page, tab);
     },
   };
 }
@@ -3385,6 +3462,7 @@ module.exports = {
   verifyChengfangReadOnlyEmpty,
   advanceChengfangPlanViewInPage,
   navigateChengfangPlanViewInPage,
+  findOverallNavigationInPage,
   handleChengfangOverlayInPage,
   dismissKnownChengfangOverlays,
   isTrustedChengfangUrl,

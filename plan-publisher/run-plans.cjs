@@ -795,6 +795,24 @@ function provePriorDayAttemptsClosure(rawAttempts, closure, date, verifiedInitia
 //   plans 无 success、confirmationConsumptions 无本日记录、attempts 三表无本日记录。
 //   拒绝收口（保持原 failed）：文件不可读/损坏、任一消费痕迹、未决发布相位、本日成功记录。
 // 返回 { ok, proof? , reason? }。proof 与调度器 strictNoPublicationProof 形状逐字一致。
+// A quarantined initial attempt is never a successful or retryable submission.
+// Only a different, later business day may prove absence for its own exact plan.
+function separateQuarantine(rec, cid, date, account, runId) {
+  const realDay = d => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d) &&
+    Number.isFinite(Date.parse(d)) && new Date(d).toISOString().slice(0, 10) === d;
+  try {
+    const q = rec.quarantine, old = q.active.frozen, original = q.original;
+    return !!account && !!runId && realDay(date) && realDay(rec.businessDate) && realDay(q.date) &&
+      rec.businessDate < q.date && q.date <= date && q.account === account && old.accountId === account &&
+      old.businessDate === rec.businessDate && old.planNumber === rec.planNumber &&
+      old.confirmationId === cid && old.runId === rec.runId && old.runId !== runId &&
+      original.status === 'unknown' && original.runId === old.runId &&
+      original.businessDate === old.businessDate && original.planNumber === old.planNumber &&
+      original.manifestHash === old.manifestHash && rec.manifestHash === old.manifestHash &&
+      Array.isArray(old.productIds) && old.productIds.length > 0 && wf.manifestHash(old) === old.manifestHash;
+  } catch { return false; }
+}
+
 function proveNoPublicationPreOpen(stateFile, attemptsFile, businessDate, scope) {
   const date = String(businessDate || '');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { ok: false, reason: 'proof-date-invalid' };
@@ -922,7 +940,10 @@ function proveNoPublicationPreOpen(stateFile, attemptsFile, businessDate, scope)
     // can never be silently dropped as "not for this day/plan" — so any such record refuses.
     const RECOGNIZED_ATTEMPT_STATUS = new Set(['pending', 'dispatched', 'unknown', 'success', 'failed']);
     for (const mapName of ['consumed', 'finalConsumed', 'reopenConsumed']) {
-      for (const rec of Object.values((store && store[mapName]) || {})) {
+      for (const [cid, rec] of Object.entries(store[mapName] || {})) {
+        // loadAttemptsStore also rejects any final/reopen entry for the quarantined CID.
+        if (mapName === 'consumed' && rec?.status === 'expired-unresolved' && !priorClosure &&
+            scopedPlan && bindShop && separateQuarantine(rec, cid, date, bindAccount, bindRunId)) continue;
         if (!rec || typeof rec !== 'object' || Array.isArray(rec)
           || !/^\d{4}-\d{2}-\d{2}$/.test(String(rec.businessDate || ''))
           || !Number.isInteger(Number(rec.planNumber)) || Number(rec.planNumber) < 1
@@ -3983,6 +4004,7 @@ function finalDialogSnapshotInPage() {
 // missing/multi/disabled button throws and performs zero clicks. No generalized
 // unknown-text acceptance, no full-root innerText fallback.
 const { roiPeriodInPage } = require('./roi-period.cjs');
+const { suggestedRoiInPage } = require('./suggested-roi.cjs');
 function clickFinalConfirmInPage(expectedText) {
   if (typeof expectedText === 'object') {
     const checked = [...document.querySelectorAll('[aria-label="净成交金额口径"] input[type=radio]:checked')];
@@ -4619,7 +4641,7 @@ function createRealDrivers(ctx) {
     }
     return planPager?.preparePlanList({page, tab});
   };
-  const advanceList = (page, fn) => planPager ? (planPager.advancePlanList || planPager.clickNextPage).call(planPager, {page}) : page.evaluate(fn);
+  const advanceList = (page, fn) => planPager ? planPager.clickNextPage({page}) : page.evaluate(fn);
   let page = ctx.page || null;
   // Last positively-read main table inside bindAccountsToAll. A failed bind must never
   // swallow explicit per-product evidence: the wrapper below returns these rows plus the
@@ -4673,7 +4695,7 @@ function createRealDrivers(ctx) {
   // 目标 ROI（客户 2026-10-11）：由当前店铺 trusted business 提供；缺失/非法回落 15。
   // 严格：只接受正有限 number（支持 13.5），绝不 Number() 脏值。
   const business = wf.bizOf(ctx.business);
-  const targetRoi = (function () {
+  const configuredRoi = (function () {
     const r = business && business.roi;
     return (typeof r === 'number' && Number.isFinite(r) && r > 0) ? r : 15;
   })();
@@ -7306,6 +7328,7 @@ function createRealDrivers(ctx) {
       catalogExhaustedPartial:result.catalogExhaustedPartial===true,lastPageReached:result.lastPageReached===true,bindFailedIds:(failedIds||[]).map(String),backfillCount:Number.isInteger(backfillCount)?backfillCount:null};
   }
   async function configurePlan({businessDate}) {
+    let targetRoi = configuredRoi;
     assertPreparationDay();
     const initial=await observe();if(!initial.creation||initial.creation.accountId!==accountId||!initial.creation.mainTableUnique)return {ok:false,reason:'creation-settings-observation-incomplete'};
     await guidancePhase();
@@ -7342,6 +7365,31 @@ function createRealDrivers(ctx) {
         await until(()=>page.evaluate(roiPeriodInPage), value=>value==='24h',settingsReadbackSettleMs,'roi-period-24h');
         toggles=await until(readSettings,o=>settingsFields(o,'roi').length===1 && settingsFields(o,'budget').length===1,settingsReadbackSettleMs,'plan-settings-fields');
       } catch(error) { return {ok:false,reason:error.message}; }
+    }
+    if (ctx.useSuggestedRoi) {
+      // Read after final selection and period switch. Two matching fresh
+      // observations prevent a transient price from the prior form being used.
+      let previous = null;
+      try {
+        const bid = await until(async () => {
+          const settings = await readSettings();
+          const fields = settingsFields(settings,'roi');
+          if (fields.length !== 1 || await page.evaluate(roiPeriodInPage) !== '24h') return null;
+          const price = await page.evaluate(suggestedRoiInPage, {
+            observation: settings.observation, index: fields[0].index,
+          });
+          return Number.isFinite(price) && price > 0 ? {price,settings} : null;
+        }, current => {
+          const stable = current && previous === current.price;
+          previous = current?.price;
+          return stable;
+        }, ctx.suggestionTimeoutMs || 15000, 'platform-suggested-roi');
+        targetRoi = bid.price;
+        toggles = bid.settings;
+      } catch(error) {
+        return {ok:false,reason:error.message === 'platform-suggested-roi-timeout'
+          ? 'platform-suggested-roi-unavailable' : error.message};
+      }
     }
     const roi=settingsFields(toggles,'roi');
     if(!guard.samePositiveDecimalValue(roi[0].value,targetRoi))await page.evaluate(guard.actionApply,{observation:toggles.observation,index:roi[0].index,op:'fill',value:String(targetRoi),kind:'roi'});
@@ -7387,7 +7435,7 @@ function createRealDrivers(ctx) {
       }
     }
     if (await page.evaluate(roiPeriodInPage) !== '24h') return {ok:false,reason:'roi-period-24h-drift'};
-    return {ok:true,planName};
+    return {ok:true,planName,...(ctx.useSuggestedRoi ? {suggestedRoi:targetRoi} : {})};
   }
   async function readFinalDialog() { return page.evaluate(finalDialogSnapshotInPage); }
   // ── R39 controlled-reopen driver methods (read the CREATION page, not managerPage) ──
@@ -7593,6 +7641,7 @@ function createRealDrivers(ctx) {
           if (!managementRowComplete(accountId)(snap) || !ids.includes(snap.rows[0].planId)
             || snap.rows[0].planName !== planName) return fail('prior-incomplete');
           hit = snap.rows[0];
+          receiptPageNumber=n;
         }
         if (n < pages) {
           if ((await advanceList(managerPage,ctx.goNextShopPageInPage))?.clicked !== true) return fail('prior-navigation');
@@ -7602,7 +7651,32 @@ function createRealDrivers(ctx) {
       return hit && seen.size === total ? { ...hit, found: true, uniqueRow: true, accountId } : fail('prior-no-row');
     } catch (_) { return fail('prior-scan-unreadable'); } finally { trace('finish'); }
   }
+  let receiptPage, receiptPageNumber;
+  async function pauseReceipt(receipt) {
+    const target=receiptPage;
+    const verify=async()=>{
+      await receipt.allowed();
+      const identity=await target.evaluate(ctx.readAccountInPage);
+      if(!managementIdentityHydrated(identity,accountId) || !MANAGEMENT_ROUTE_RE.test(String(identity.url)) ||
+          receipt.accountId!==accountId) throw new Error('pause-identity-drift');
+    };
+    await verify();
+    // A complete multi-page read ends on the last page, not necessarily the hit.
+    if (receiptPageNumber && receiptPageNumber !== (await target.evaluate(ctx.readShopPaginationInPage)).activePage) {
+      await target.evaluate(ctx.goFirstShopPageInPage);
+      await settleShopTabList(ctx.readShopRowsInPage,ctx.readShopPaginationInPage,1);
+      for(let n=2;n<=receiptPageNumber;n++){
+        await verify();
+        if(!(await advanceList(target,ctx.goNextShopPageInPage))?.clicked) throw new Error('pause-page-missing');
+        await settleShopTabList(ctx.readShopRowsInPage,ctx.readShopPaginationInPage,n);
+      }
+    }
+    return require('./single-plan-pause.cjs').pauseReceipt({...receipt,page:target,allowed:verify,
+      controller:ctx.createPlanController({}),readRows:readManagementRowsInPage});
+  }
   async function readManagementRow({planName,accountId:expectedAccountId,scanPrior,onPriorScan}) {
+    receiptPage=managerPage;
+    receiptPageNumber=null;
     const acc = String(expectedAccountId || accountId);
     if (acc !== String(accountId)) return { found: false, reason: 'management-account-identity-unknown' };
     const direct = await readRowOnRedirectedManagementPage(planName, acc);
@@ -7614,7 +7688,7 @@ function createRealDrivers(ctx) {
     // falls through exactly like before.
     const fallbackEligible = !!direct && direct.found === false
       && (direct.reason === 'management-row-or-required-fields-timeout' || direct.reason === 'management-row-read-failed');
-    if (direct && !fallbackEligible) return direct;
+    if (direct && !fallbackEligible) { receiptPage=page; return direct; }
     await managerPage.goto(managementUrl,{waitUntil:'domcontentloaded',timeout:60000});
     if(String(expectedAccountId||accountId)!==String(accountId))return {found:false,reason:'management-account-identity-unknown'};
     const settled=await settleManagementIdentity(accountId);
@@ -7862,7 +7936,7 @@ function createRealDrivers(ctx) {
     if(obs.creation.commissionChecked!==true) await page.evaluate(ensureCommissionInPage);
     const fresh=await observe();
     return {header:{originOk:/^https:\/\/qianchuan\.jinritemai\.com$/.test(new URL(fresh.url).origin),accountId:fresh.creation.accountId,commissionOptionPresent:fresh.creation.commissionChecked===true},guidance:{handled:guidance.handled,flagsSaved:guidance.flagsSaved===true}};
-  },browseProducts,bindAccountsToAll,readMainTable,awaitMainTableStable,repairDraft,configurePlan,readFinalDialog,readModalLandscape,clickNativePublishPlan,awaitFinalDialog,readManagementRow,readManagementAbsence,readCurrentShopEnableState,readExistingPlanIds,saveCookies,commitPicker,
+  },browseProducts,bindAccountsToAll,readMainTable,awaitMainTableStable,repairDraft,configurePlan,readFinalDialog,readModalLandscape,clickNativePublishPlan,awaitFinalDialog,readManagementRow,pauseReceipt,readManagementAbsence,readCurrentShopEnableState,readExistingPlanIds,saveCookies,commitPicker,
     observe:async()=>{
       const obs=await observe();
       if(obs.creation) obs.creation.roiPeriod=await page.evaluate(roiPeriodInPage);
@@ -8191,7 +8265,7 @@ async function resumeKnownFinalCore(d, authorityMode) {
   // Used both by the default final-only path (reopenClicks 0) and by a controlled reopen
   // that brought the known dialog back (reopenClicks 1). The "is this planId new?" test
   // uses ONLY the pre-click frozen old-id set; the management page is never re-scanned.
-  async function finalizeKnownDialogClick(reopenClicks) {
+  async function finalizeKnownDialogClick(reopenClicks, expectedText) {
     // Gate B (auto): fresh policy + Shanghai-day revalidation IMMEDIATELY before the
     // final consumption; drift here is still pre-mark -> plain refuse, ZERO marks and
     // ZERO clicks on any ledger.
@@ -8233,7 +8307,7 @@ async function resumeKnownFinalCore(d, authorityMode) {
     }
     let finalClick;
     try {
-      finalClick = await d.clickFinalConfirm({ expectedText: wf.FINAL_EXCLUSION_TEXT, confirmationId: frozen.confirmationId, manifestHash: frozen.manifestHash });
+      finalClick = await d.clickFinalConfirm({ expectedText, confirmationId: frozen.confirmationId, manifestHash: frozen.manifestHash });
     } catch (error) {
       try { guard.recordFinalConfirmationOutcome(d.attemptsFile, frozen.confirmationId, 'unknown'); } catch (_) {}
       if (reopenClicks) { try { guard.recordReopenOutcome(d.attemptsFile, frozen.confirmationId, 'unknown'); } catch (_) {} }
@@ -8252,7 +8326,7 @@ async function resumeKnownFinalCore(d, authorityMode) {
   // Known unique modal + unique enabled semantic button, read fresh before reserving.
   const dlg = await d.readFinalDialog();
   const knownFinalNow = !!dlg && dlg.visible === true && wf.matchFinalExclusionDialog(dlg.text).known && wf.resolveFinalPublishButton(dlg.confirmTarget).ok;
-  if (knownFinalNow) return finalizeKnownDialogClick(0);
+  if (knownFinalNow) return finalizeKnownDialogClick(0, dlg.text);
 
   // The known final dialog is NOT present. Default stays final-only -> refuse, and the
   // scheduled AUTO mode NEVER opens this controlled reopen (no native initial click, no
@@ -8310,7 +8384,7 @@ async function resumeKnownFinalCore(d, authorityMode) {
     try { guard.recordReopenOutcome(d.attemptsFile, frozen.confirmationId, 'unknown'); } catch (_) {}
     return { status: 'unknown', reason: 'reopen-new-unknown-modal', clicked: false, clicks: 0, reopenClicks: 1, finalClicks: 0, noReplay: true };
   }
-  if (knownAfterReopen) return finalizeKnownDialogClick(1);
+  if (knownAfterReopen) return finalizeKnownDialogClick(1, dlg2.text);
   if (noDialogAfterReopen) {
     // No dialog at all: the platform may have submitted directly. Verify with a fresh
     // management readback; ONLY a confirmed exact name + NEW id + complete settings is a
@@ -8798,12 +8872,12 @@ async function main() {
       if(wf.hasUnresolvedPlan(activeState))throw new Error('day-state-pending-or-unknown-read-only-recovery-required');
       dayState={...activeState,runId,businessDate:date,active:null,lastSelected:[]};
       const attemptedSet=new Set(dayState.attempted||[]);const hints={...(dayState.hints||{})};
-      const drivers=createRealDrivers({onCatalogEnd:page=>recordCatalogEnd(paths,business,wf.shanghaiDate(Date.now()),page),page:null,managerPage,context,dayState,persist,publishedIds,attemptedSet,hints,accountId:business.accountId,business,boundAccounts:business.boundAccounts||null,productsPerPlan:business.productsPerPlan,creationUrl:business.creationUrl,managementUrl:shopProfile.managementUrlFor(business),legacyBusiness:legacyDefault,guidancePrivateDir:guidanceScope.privateDir,opened,projectRoot:root,planNumber,runId,dismissObstructions:true,cancelConfirmHandling:true,requireDrawerStability:true,readAccountInPage:readChengfangAccountInPage,clickSubTab:clickChengfangSubTab,createPlanController:createChengfangController,readShopRowsInPage:collectChengfangRowsInPage,readShopPaginationInPage:collectChengfangPaginationInPage,goFirstShopPageInPage:clickChengfangFirstPageInPage,goNextShopPageInPage:clickChengfangNextPageInPage});
+      const drivers=createRealDrivers({useSuggestedRoi:true,onCatalogEnd:page=>recordCatalogEnd(paths,business,wf.shanghaiDate(Date.now()),page),page:null,managerPage,context,dayState,persist,publishedIds,attemptedSet,hints,accountId:business.accountId,business,boundAccounts:business.boundAccounts||null,productsPerPlan:business.productsPerPlan,creationUrl:business.creationUrl,managementUrl:shopProfile.managementUrlFor(business),legacyBusiness:legacyDefault,guidancePrivateDir:guidanceScope.privateDir,opened,projectRoot:root,planNumber,runId,dismissObstructions:true,cancelConfirmHandling:true,requireDrawerStability:true,readAccountInPage:readChengfangAccountInPage,clickSubTab:clickChengfangSubTab,createPlanController:createChengfangController,readShopRowsInPage:collectChengfangRowsInPage,readShopPaginationInPage:collectChengfangPaginationInPage,goFirstShopPageInPage:clickChengfangFirstPageInPage,goNextShopPageInPage:clickChengfangNextPageInPage});
       // The manager page/context and drivers are held for the complete run. Each
       // preparation creates its own fresh creation page and never carries an old
       // selected list or confirmation into the next plan.
       const prep=await wf.preparePlan({
-        planNumber,runId,businessDate:date,dayState,business,publishedIds:[...publishedIds],publishedSet:publishedIds,
+        useSuggestedRoi:true,planNumber,runId,businessDate:date,dayState,business,publishedIds:[...publishedIds],publishedSet:publishedIds,
         requireRealDrivers:true,openCreationPage:drivers.openCreationPage,browseProducts:drivers.browseProducts,
         commitPicker:drivers.commitPicker,getResolvedBoundAccounts:()=>drivers.resolvedBoundAccounts,
         bindAccountsToAll:drivers.bindAccountsToAll,readMainTable:drivers.readMainTable,awaitMainTableStable:drivers.awaitMainTableStable,repairDraft:drivers.repairDraft,
@@ -8815,6 +8889,7 @@ async function main() {
         console.log(JSON.stringify({op:'stopped',stage:prep.stage,reason:prep.reason,planNumber}));break;
       }
       const frozen=prep.frozen;
+      business=shopProfile.buildShopProfile({...business,roi:frozen.roi});
       // Adopt the RESOLVED profile for freeze/confirmation/publish. A generic shop that
       // started with null targets discovers them during preparation; main must NOT keep
       // the initial null-target profile (which would skip the frozen-target identity
@@ -9203,6 +9278,8 @@ async function runScheduledPlan(businessInput, opts) {
     if (typeof o.currentShopProvider !== 'function') return null;
     try { const s = o.currentShopProvider(); return s ? s : { missing: true }; } catch (_) { return { unreadable: true }; }
   }
+  // Page target is a policy setting, separate from the per-draft bid.
+  const policyTargetRoi = business.roi;
   function policyDriftReason() {
     if (o.autoConfirm !== true) return 'auto-confirm-not-authorized';
     const p = freshPolicy();
@@ -9227,7 +9304,7 @@ async function runScheduledPlan(businessInput, opts) {
     if (shop) {
       if (shop.deleted === true) return 'shop-deleted';
       if (shop.accountId != null && String(shop.accountId) !== '' && String(shop.accountId) !== String(business.accountId)) return 'shop-account-drift';
-      if (shop.targetRoi != null && String(shop.targetRoi) !== String(business.roi)) return 'shop-roi-drift';
+      if (shop.targetRoi != null && String(shop.targetRoi) !== String(policyTargetRoi)) return 'shop-roi-drift';
       if (Number(shop.productsPerPlan ?? wf.BUSINESS.productsPerPlan) !== business.productsPerPlan) return 'shop-products-per-plan-drift';
     }
     return null;
@@ -9371,6 +9448,7 @@ async function runScheduledPlan(businessInput, opts) {
     }
     const driversFactory = typeof o.driversFactory === 'function' ? o.driversFactory : createRealDrivers;
     drivers = driversFactory({
+      useSuggestedRoi: o.useSuggestedRoi === true,
       page: null, managerPage: opened.target, context, dayState, persist, publishedIds, attemptedSet, hints,
       dismissPlanGuides: readers.dismissKnownChengfangOverlays,
       onReadError: event => {
@@ -9395,9 +9473,10 @@ async function runScheduledPlan(businessInput, opts) {
     // The detached draft has no selected rows. A settings failure or an
     // unreadable binding panel does not disqualify the products it contained.
     const retryFromFirstCategory = dayStateInitial.active?.status === 'preparation-stopped'
-      && ['prepare-stopped:roi-budget-fields-not-unique', 'prepare-stopped:batch-result-panel-target-not-verified']
+      && ['prepare-stopped:platform-suggested-roi-unavailable', 'prepare-stopped:roi-budget-fields-not-unique', 'prepare-stopped:batch-result-panel-target-not-verified']
         .includes(dayStateInitial.active.reason);
     const prep = await wf.preparePlan({
+      useSuggestedRoi: o.useSuggestedRoi === true,
       planNumber, runId, businessDate, dayState, business, publishedIds: [...publishedIds], publishedSet: publishedIds,
       requireRealDrivers: true, openCreationPage: drivers.openCreationPage, browseProducts: drivers.browseProducts,
       commitPicker: drivers.commitPicker, getResolvedBoundAccounts: () => drivers.resolvedBoundAccounts,
@@ -9459,6 +9538,7 @@ async function runScheduledPlan(businessInput, opts) {
       return result('blocked', prepReason, { stage: prep.stage, noAction: true });
     }
     const frozen = prep.frozen;
+    if (o.useSuggestedRoi === true) business = shopProfile.buildShopProfile({...business, roi:frozen.roi});
     const driverResolved = drivers.resolvedBoundAccounts;
     const resolvedBound = (driverResolved && driverResolved.length) ? driverResolved : (frozen.boundAccounts || null);
     if (resolvedBound && resolvedBound.length && String((business.boundAccounts || []).join(',')) !== String(resolvedBound.join(','))) {
@@ -9673,11 +9753,13 @@ async function runScheduledPlan(businessInput, opts) {
       return result('blocked', 'confirmation-refused:' + (res.reason || 'refused'), { planNumber, manifestHash: frozen.manifestHash, noAction: true, noReplay: true });
     }
     let outcome = res.status === 'success' ? 'success' : res.status === 'failed' ? 'failed' : 'unknown';
+    const postPublishPause = outcome==='success' && o.checkPublishedPause
+      ? await require('./single-plan-pause.cjs').handleReceipt({check:o.checkPublishedPause,drivers,frozen,planId:res.planId}) : null;
     const cookie = await drivers.saveCookies().catch(error => ({ status: 'failed', reason: scheduledErrorText(error) }));
     cookiesSaved = true;
     try {
       const updated = wf.loadDayState(STATE_FILE, businessDate);
-      updated.active = { status: outcome === 'success' ? 'publish-finalizing' : 'publish-unknown', planNumber, frozen, reason: res.reason || null, planId: res.planId || null, authorizedBy: AUTHORIZED_BY };
+      updated.active = { ...(postPublishPause ? {postPublishPause} : {}), status: outcome === 'success' ? 'publish-finalizing' : 'publish-unknown', planNumber, frozen, reason: res.reason || null, planId: res.planId || null, authorizedBy: AUTHORIZED_BY };
       wf.persistDayState(STATE_FILE, updated); dayState = updated;
       if (outcome === 'success') {
         const newStore = wf.appendPublished(wf.loadPublishedStore(PUBLISHED_FILE, paths.seedFile, business.accountId), { productIds: frozen.productIds, planId: res.planId, date: businessDate });
@@ -9707,7 +9789,7 @@ async function runScheduledPlan(businessInput, opts) {
             : ('publication-consume-missing:' + prior),
         };
       }
-      updated.active = { status: outcome === 'success' ? 'post-publish-enable-check-pending' : 'publish-unknown', planNumber, frozen, reason: res.reason || null, planId: res.planId || null, cookieStatus: cookie.status, authorizedBy: AUTHORIZED_BY };
+      updated.active = { ...(postPublishPause ? {postPublishPause} : {}), status: outcome === 'success' ? 'post-publish-enable-check-pending' : 'publish-unknown', planNumber, frozen, reason: res.reason || null, planId: res.planId || null, cookieStatus: cookie.status, authorizedBy: AUTHORIZED_BY };
       if (outcome === 'success') { updated.lastSelected = []; updated.runId = runId; updated.businessDate = businessDate; }
       wf.persistDayState(STATE_FILE, updated); dayState = updated;
     } catch (error) {
@@ -9754,7 +9836,7 @@ async function runScheduledPlan(businessInput, opts) {
     if (outcome !== 'success') preserveOwnedBrowser = true;
     return result(outcome, res.reason || null, {
       planId: res.planId || null, planNumber, confirmationId: frozen.confirmationId, manifestHash: frozen.manifestHash,
-      businessDate, runId, cookieStatus: cookie.status || null, postPublishEnable,
+      businessDate, runId, cookieStatus: cookie.status || null, postPublishEnable, ...(postPublishPause ? {postPublishPause} : {}),
       clicks: (res.clickResult && res.clickResult.clicked === true ? 1 : 0) + (res.finalClick && res.finalClick.clicked === true ? 1 : 0),
       noReplay: outcome !== 'success',
     });
@@ -10255,6 +10337,8 @@ async function recoverShopDayReadback(shopLike, businessDate, opts) {
       }
       const planId = String(clsFinal.planId || (rb && rb.planId) || '');
       if (!/^\d{12,20}$/.test(planId)) return { ok: true, status: 'unknown', noReplay: true, reason: 'recovered-plan-id-invalid', ...summaryBase, accountId: business.accountId };
+      const postPublishPause = o.checkPublishedPause && businessDate===wf.shanghaiDate(nowMs())
+        ? await require('./single-plan-pause.cjs').handleReceipt({check:o.checkPublishedPause,drivers,frozen,planId}) : null;
       // per-fact immediate persistence, attempts first so a crash can never leave the day
       // state claiming success while the ledger still shows an unresolved publish.
       recoveryStage = 'persist';
@@ -10291,11 +10375,11 @@ async function recoverShopDayReadback(shopLike, businessDate, opts) {
         status: 'published-success', planNumber: Number(frozen.planNumber), frozen, planId,
         authorizedBy: 'recurring-user-policy',
         postPublishEnable: { status: planFact.status, reason: current.reason || planFact.gap || null, actionTaken: false },
-        actionTaken: false, recoveredBy: 'scheduled-readback-recovery', recoveredAt: new Date(nowMs()).toISOString(),
+        ...(postPublishPause ? {postPublishPause} : {}), actionTaken: false, recoveredBy: 'scheduled-readback-recovery', recoveredAt: new Date(nowMs()).toISOString(),
         ...(priorInitialOnly ? { recoveredFrom: a.reason } : {}),
       };
       wf.persistDayState(STATE_FILE, latest);
-      return { ok: true, status: 'recovered', planNumber: Number(frozen.planNumber), planId, confirmationId: cid, manifestHash: String(frozen.manifestHash), enableStatus: planFact.status, ...summaryBase, accountId: business.accountId };
+      return { ok: true, status: 'recovered', ...(postPublishPause ? {postPublishPause} : {}), planNumber: Number(frozen.planNumber), planId, confirmationId: cid, manifestHash: String(frozen.manifestHash), enableStatus: planFact.status, ...summaryBase, accountId: business.accountId };
     }
     // (b) proven enable-stopped (same- or cross-day) → readback-gated durable close.
     if (a.status === 'post-publish-enable-stopped') {

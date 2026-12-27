@@ -335,3 +335,19 @@ test('S69 guard: an unknown initial WITHOUT any controlled context is still refu
     assert.ok(!Object.prototype.hasOwnProperty.call(guard.loadAttemptsStore(L.attemptsFile).finalConsumed, 'conf-1'));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('经授权新文案绑定当前确认版本，成功后不再派发，变更任何说明时停止',async()=>{
+  for(const text of [pw.FINAL_EXCLUSION_TEXT_V2,pw.FINAL_EXCLUSION_TEXT_V2+'额外提示']){
+    const f=scheduledFixture({dialog:{text}});
+    try{
+      const seen=[];
+      f.deps.clickFinalConfirm=async arg=>{seen.push(arg.expectedText);return {clicked:true}};
+      const r=await rp.resumeScheduledKnownFinalOnly(f.deps);
+      if(text===pw.FINAL_EXCLUSION_TEXT_V2){
+        assert.equal(r.status,'success',JSON.stringify(r));
+        await rp.resumeScheduledKnownFinalOnly(f.deps);
+        assert.deepEqual(seen,[text]);
+      }else assert.deepEqual(seen,[]);
+    }finally{fs.rmSync(f.dir,{recursive:true,force:true})}
+  }
+});

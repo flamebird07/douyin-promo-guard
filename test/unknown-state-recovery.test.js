@@ -469,7 +469,11 @@ test('T9 现有保护不回退：身份失败/重复 ID 不重试，分页严格
     const mon = buildMonitor({ dataDir, openerFn: fake.opener });
     const r = await mon._readCurrentAdState(SHOP_A);
     assert.match(r.error.reason, /分页结束标记不明确/);
-    assert.equal(fake.calls.opener, 1);
+    assert.equal(r.state, 'unknown');
+    assert.equal(fake.calls.opener, 2, '首屏 hasNext=null 仅允许新会话完整重读一次');
+    assert.equal(fake.calls.close, 2);
+    assert.equal(fake.calls.adClicks, 0);
+    assert.equal(fake.calls.click, 0);
   }
 });
 

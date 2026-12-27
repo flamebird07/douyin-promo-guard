@@ -172,10 +172,8 @@ test('mixed 只开启暂停项（不点已开）', async (t) => {
   assert.strictEqual(pauseClicks(track.clickLog).length, 0);
 });
 
-test('07:00 定时开启窗口未到点拒绝（enableHour 前 blocked_window）', async (t) => {
-  // 窗口语义（2026-09-29 去上界后）：daily_schedule 自 enableHour 起至当日结束均放行，
-  // 窗外仅剩 enableHour 之前——08:30 已在窗口内会执行开启，故以 06:30 构造窗外场景。
-  const clock = makeClock(shanghaiMs('2026-09-12', '06:30'));
+test('00:05 每日首查前拒绝开启', async (t) => {
+  const clock = makeClock(shanghaiMs('2026-09-12', '00:04'));
   const { mon } = await setupDefault(t, {
     clock, costCents: 5000,
     fixture: { plans: { '全店托管': [{ ...TUOGUAN, checked: false }], '商品自选': ZIX(1, false) } },
@@ -241,13 +239,13 @@ test('演练 / enableEnabled=false → 零点击', async (t) => {
 
 test('隔离：refreshView 抛错 → blocked/unknown，零开关调用', async (t) => {
   const clock = makeClock(shanghaiMs('2026-09-12', '08:30'));
-  let clicks = 0;
+  let sessions = 0;
   const { mon } = await setupDefault(t, {
     clock, costCents: 5000,
     fixture: { plans: { '全店托管': [{ id: 't1', checked: false }], '商品自选': [] } },
   });
   mon._chengfangOpener = async () => {
-    clicks += 1;
+    sessions += 1;
     return {
       page: {},
       controller: {
@@ -263,7 +261,7 @@ test('隔离：refreshView 抛错 → blocked/unknown，零开关调用', async 
   assert.strictEqual(r.state, 'unknown');
   assert.strictEqual(r.error && r.error.status, 'blocked');
   assert.match(r.error.reason || '', /刷新失败/);
-  assert.strictEqual(clicks, 1, '仅读取会话');
+  assert.strictEqual(sessions, 2, '首次读取和一次只读重试');
 });
 
 test('隔离：新 UI 刷新未成功 / 重设每页条数失败 → blocked，零开关', async (t) => {
@@ -487,4 +485,23 @@ test('隔离 pollOnce：activePage 重复 → blocked，零 enable/pause/switch'
   assert.strictEqual(r.results[0].status, 'blocked');
   assert.strictEqual(r.results[0].zeroClick, true);
   assert.strictEqual(sw, 0);
+});
+
+test('20 元保护：全开、混合和已关闭的店铺即使超标也不发出暂停请求', async (t) => {
+  for (const [costCents, managed, selected] of [[295, true, true], [1999, false, true], [1999, false, false]]) {
+    const { mon, track } = await setupDefault(t, {
+      clock: makeClock(shanghaiMs('2026-09-12', '08:30')),
+      costCents, orders: 1,
+      fixture: { plans: { '全店托管': [{ ...TUOGUAN, checked: managed }], '商品自选': ZIX(2, selected) } },
+    });
+    const { results } = await mon.pollOnce('interval');
+    assert.strictEqual(results[0].decision, 'spend_protected');
+    assert.strictEqual(results[0].zeroClick, true);
+    assert.strictEqual(pauseClicks(track.clickLog).length, 0);
+    assert.strictEqual(mon.actions.length, 0);
+    const row = mon.getStatus().shopRows[0];
+    assert.strictEqual(row.spendFloorCents, 2000);
+    assert.strictEqual(row.spendProtected, true);
+    assert.strictEqual(row.pauseEligible, false);
+  }
 });

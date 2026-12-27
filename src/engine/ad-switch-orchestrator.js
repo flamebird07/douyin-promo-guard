@@ -458,6 +458,25 @@ class AdSwitchOrchestrator {
     return r;
   }
 
+  settleUnknownEnableTargetNotAchieved(shopId, actionId, { evidence, note, persist } = {}) {
+    const r = this.gate.settleUnknownTargetNotAchieved(shopId, actionId, {
+      evidence: evidence || {},
+      note: note || null,
+    }, { persist: persist || undefined });
+    this.audit({
+      kind: 'ad-switch',
+      step: 'resolve-unknown',
+      shopId,
+      actionId,
+      ok: r.ok === true,
+      settledAs: r.ok === true ? (r.kind || 'enable_target_not_achieved') : null,
+      confirmed: false,
+      evidence: evidence || null,
+      reason: r.reason || null,
+    });
+    return r;
+  }
+
   isBusy(shopId) {
     return this.gate.isBusy(shopId);
   }

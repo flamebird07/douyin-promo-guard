@@ -30,6 +30,8 @@ async function inventory(page, account, date, start, name, n=1) {
 }
 
 async function stable(page, ...args) {
+  const controller = reader.createChengfangController({});
+  await controller.preparePlanList({page,tab:'商品自选'});
   const all={names:[],hits:[]};
   let total, size;
   for(let n=1;n<=20;n++){
@@ -49,7 +51,7 @@ async function stable(page, ...args) {
     assert(a.total===total && a.size===size);
     all.names.push(...a.names);all.hits.push(...a.hits);
     if(!a.more)break;
-    assert((await page.evaluate(reader.clickChengfangNextPageInPage)).clicked);
+    assert((await controller.clickNextPage({page})).clicked);
   }
   assert.equal(all.names.length,total);
   assert.equal(new Set(all.names.map(x=>x[0])).size,total);

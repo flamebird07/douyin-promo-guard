@@ -76,30 +76,21 @@ test('unknown → unknown_blocked', () => {
   assert.strictEqual(r.zeroClick, true);
 });
 
-test('规则 C：0 单 + 正费用 → zero_order_no_pause（观察/告警、零点击），绝不 should_pause', () => {
-  for (const currentAdState of ['on', 'off', 'mixed']) {
-    const r = dec({ orders: 0, costCents: 5000, currentAdState });
-    assert.strictEqual(r.metric, METRIC.ZERO_ORDER, `${currentAdState}：0 单不参与费比比较`);
-    assert.strictEqual(r.decision, DECISION.ZERO_ORDER_NO_PAUSE);
-    assert.strictEqual(r.action, null);
-    assert.strictEqual(r.zeroClick, true);
-    assert.strictEqual(r.pauseEligible, false);
-    assert.strictEqual(r.roiTooLow, false);
-    assert.notStrictEqual(r.decision, DECISION.SHOULD_PAUSE);
+test('确认 0 单时，满 20 元暂停仍开启的广告，已关闭的保持关闭', () => {
+  for (const costCents of [2000, 2001, 5000]) {
+    for (const currentAdState of ['on', 'mixed', 'off']) {
+      const r = dec({ orders: 0, costCents, currentAdState });
+      assert.strictEqual(r.metric, METRIC.ABOVE);
+      assert.strictEqual(r.decision, currentAdState === 'off' ? DECISION.ALREADY_OFF : DECISION.SHOULD_PAUSE);
+      assert.strictEqual(r.action, currentAdState === 'off' ? null : 'pause');
+    }
+  }
+  for (const orders of [null, undefined, '0', -1, NaN]) {
+    assert.strictEqual(dec({costCents: 2000, orders, currentAdState: 'on'}).decision, DECISION.DATA_BLOCKED);
   }
 });
 
-test('规则 C：0 单 + 0 费用 → zero_order_no_pause（不 pause）', () => {
-  for (const currentAdState of ['on', 'off', 'mixed']) {
-    const r = dec({ orders: 0, costCents: 0, currentAdState });
-    assert.strictEqual(r.metric, METRIC.ZERO_ORDER);
-    assert.strictEqual(r.decision, DECISION.ZERO_ORDER_NO_PAUSE);
-    assert.strictEqual(r.action, null);
-    assert.strictEqual(r.zeroClick, true);
-  }
-});
-
-test('规则 C：0 单仍先走 unknown fail-closed', () => {
+test('0 单仍先走 unknown fail-closed', () => {
   const r = dec({ orders: 0, costCents: 5000, currentAdState: 'unknown' });
   assert.strictEqual(r.decision, DECISION.UNKNOWN_BLOCKED);
   assert.strictEqual(r.zeroClick, true);
@@ -368,9 +359,9 @@ test('metric 与 decision 标签分离（矩阵）', () => {
   const rows = [
     [1, 1, 'off', METRIC.BELOW, DECISION.SHOULD_ENABLE],
     [1, 1, 'on', METRIC.BELOW, DECISION.ALREADY_ON],
-    // D55（2026-10-30 取消消耗门槛）：严格超标即暂停资格；1.01 元（101 分 > 1×100 分）
-    // 在 on 状态应直接 should_pause，不再有保护区零动作分支。
-    [101, 1, 'on', METRIC.ABOVE, DECISION.SHOULD_PAUSE],
+    [101, 1, 'on', METRIC.ABOVE, DECISION.SPEND_PROTECTED],
+    [1999, 1, 'mixed', METRIC.ABOVE, DECISION.SPEND_PROTECTED],
+    [2000, 1, 'on', METRIC.ABOVE, DECISION.SHOULD_PAUSE],
     [10001, 1, 'on', METRIC.ABOVE, DECISION.SHOULD_PAUSE],
     [10001, 1, 'off', METRIC.ABOVE, DECISION.ALREADY_OFF],
     [100, 1, 'on', METRIC.EQUAL, DECISION.EQUAL_NO_ACTION],
@@ -400,7 +391,7 @@ test('mixed：above+mixed → should_pause（仅停 on 项）；below+mixed → 
   const eq = dec({ costCents: 5000, orders: 50, currentAdState: 'mixed' });
   assert.strictEqual(eq.metric, METRIC.EQUAL);
   // D55（2026-10-30 取消 50 元下限）：equal+mixed 仍按原「统一暂停」策略收敛到 off（仅点 on 项），
-  // 不再被消耗门槛阻挡；spendProtected 兼容字段恒 false。
+  // 50 元已达到自动暂停门槛。
   assert.strictEqual(eq.decision, DECISION.SHOULD_PAUSE);
   assert.strictEqual(eq.zeroClick, false);
   assert.strictEqual(eq.action, 'pause');
@@ -417,4 +408,24 @@ test('unknown 仍 fail-closed（含超标），不因 over 绕过', () => {
   const r = dec({ costCents: 10001, currentAdState: 'unknown' });
   assert.strictEqual(r.decision, DECISION.UNKNOWN_BLOCKED);
   assert.strictEqual(r.zeroClick, true);
+});
+
+test('当天全店消耗不足20元不自动暂停，保留低成本开启、零单观察和身份核验', () => {
+  for (const costCents of [0, 37, 295, 347, 1900, 1999]) {
+    for (const currentAdState of ['on', 'mixed', 'off', 'unknown']) {
+      for (const orders of [0, 1, 19, 20]) {
+        const r = dec({ costCents, currentAdState, orders });
+        assert.notEqual(r.action, 'pause');
+        assert.strictEqual(r.pauseEligible, false);
+        assert.strictEqual(r.spendProtected, true);
+        if (currentAdState === 'unknown') assert.strictEqual(r.decision, DECISION.UNKNOWN_BLOCKED);
+        else if (orders === 0) assert.strictEqual(r.zeroClick, true);
+        else if (costCents < orders * TH && currentAdState !== 'on') assert.strictEqual(r.action, 'enable');
+        else assert.strictEqual(r.zeroClick, true);
+      }
+    }
+  }
+  assert.strictEqual(dec({costCents: 2000, orders: 0, currentAdState: 'on'}).action, 'pause');
+  assert.strictEqual(dec({costCents: 2000, orders: 20, currentAdState: 'on'}).zeroClick, true);
+  assert.strictEqual(dec({costCents: 2001, orders: 20, currentAdState: 'on'}).action, 'pause');
 });

@@ -3,20 +3,8 @@
 /**
  * 阈值 → 开关目标状态 决策层（本文件不接触真实广告页面）。
  *
- * 两套标签（勿混称）：
- *   metric   —— 指标相对阈值：below_threshold | equal_threshold | above_threshold
- *                | zero_order_observation（0 单，不参与费比比较）
- *   decision —— 是否保持/需要动作/被阻止：
- *                should_enable | should_pause | already_on | already_off
- *                | equal_no_action | zero_order_no_pause | unknown_blocked | data_blocked
- *
- * 规则 C（用户 2026-11-01 拍板，全店口径）：
- *   orders === 0 → metric=zero_order_observation，decision=zero_order_no_pause，
- *                  零点击、仅观察/告警；不得因 costCents > 0 触发 should_pause。
- *   orders >= 1 → expectedCents = orders × thresholdCents（安全整数，溢出 → data_blocked）
- *                  costCents  <  expectedCents → below_threshold → 目标 on
- *                  costCents === expectedCents → equal_threshold → 保持当前状态
- *                  costCents  >  expectedCents → above_threshold → 目标 off
+ * 全店订单数为非负整数，含 0 单。当天消耗不足 20 元时不自动暂停。
+ * 当天消耗达到门槛后按订单数 × 每单阈值判断。订单数为 0 时限额为 0。
  *
  * 决策必须使用**当前**广告状态 currentAdState: 'on' | 'off' | 'mixed' | 'unknown'。
  * 历史 adBelief 不得代替当前状态。
@@ -28,14 +16,8 @@
  *   已确认统一的 on/off 在等于阈值时仍保持现状（equal_no_action，零动作）。
  * identityOk 必须严格 === true 才通过；缺失/null/字符串一律 data_blocked。
  * unknown / 数据异常 / 身份不匹配 / 乘法溢出 → fail-closed，零点击；
- * 0 单是合法观测，不是异常：按规则 C 走 zero_order_no_pause（观察/告警、零点击），
- * 与正单公式彻底分离；未知状态仍优先 unknown_blocked。
- *
- * 取代旧口径：2026-10-27 零单修正与 2026-10-30 D55 中「0 单与正单同一公式、
- * 0 单正费用即 above / 可 pause」的部分，自规则 C 起不再适用；D55 取消 50 元
- * 消耗门槛的其余部分不变（spendProtected 兼容字段恒 false，spendFloorCents=0）。
- * - 低于阈值仍按原语义 should_enable；等于阈值 on/off 仍 equal_no_action；
- * - equal + mixed 的既有「统一暂停」策略保留（仅适用于 orders >= 1）。
+ * 当天消耗不足 20 元时，所有自动暂停（包括 mixed 收敛）返回 spend_protected。
+ * 低于每单成本阈值的自动开启保持原规则。
  */
 
 const { DataGuardError } = require('../lib/errors');
@@ -48,7 +30,6 @@ const METRIC = Object.freeze({
   BELOW: 'below_threshold',
   EQUAL: 'equal_threshold',
   ABOVE: 'above_threshold',
-  ZERO_ORDER: 'zero_order_observation',
 });
 
 /** 动作决策（decision）：保持 / 需要动作 / 被阻止 */
@@ -58,7 +39,6 @@ const DECISION = Object.freeze({
   ALREADY_ON: 'already_on',
   ALREADY_OFF: 'already_off',
   EQUAL_NO_ACTION: 'equal_no_action',
-  ZERO_ORDER_NO_PAUSE: 'zero_order_no_pause',
   SPEND_PROTECTED: 'spend_protected',
   UNKNOWN_BLOCKED: 'unknown_blocked',
   DATA_BLOCKED: 'data_blocked',
@@ -166,7 +146,7 @@ function decideAdSwitchAction({
   }
   base.expectedCents = expectedCents;
 
-  // 4) 复用 rules 整数判定（规则 C：0 单只观察，不与正单同一公式）
+  // 4) 复用 rules 整数判定
   let evalR;
   try {
     evalR = evaluateWholeShopCostPerOrder({ costCents, orders, thresholdCents });
@@ -182,19 +162,16 @@ function decideAdSwitchAction({
     throw e;
   }
 
-  // 5) metric：0 单单列观察；正单按低于/等于/高于（严格整数，等于不切换）
+  // 5) metric：所有有效订单数统一比较（严格整数，等于不切换）
   let metric;
-  if (orders === 0) metric = METRIC.ZERO_ORDER;
-  else if (costCents < expectedCents) metric = METRIC.BELOW;
+  if (costCents < expectedCents) metric = METRIC.BELOW;
   else if (costCents === expectedCents) metric = METRIC.EQUAL;
   else metric = METRIC.ABOVE;
   base.metric = metric;
 
-  // 无消耗门槛：spendProtected 兼容保留且恒 false；严格 above 即暂停资格。
-  const spendProtected = SPEND_FLOOR_CENTS > 0 && costCents <= SPEND_FLOOR_CENTS;
-  base.spendProtected = spendProtected;
-  base.pauseEligible = metric === METRIC.ABOVE && !spendProtected;
-  base.roiTooLow = base.pauseEligible;
+  base.spendProtected = evalR.spendProtected;
+  base.pauseEligible = evalR.pauseEligible;
+  base.roiTooLow = evalR.roiTooLow;
 
   // 6) 当前状态 unknown → 阻止（不因超标绕过；0 单同样先 fail-closed）
   if (!AD_STATES.has(currentAdState) || currentAdState === 'unknown') {
@@ -209,18 +186,12 @@ function decideAdSwitchAction({
     };
   }
 
-  // 6b) 规则 C（2026-11-01）：0 单一律不暂停——仅观察/告警、零点击。
-  // 即使 costCents > 0 也不得触发 should_pause；on/off/mixed 一律返回同一观察决策。
-  if (orders === 0) {
+  if (evalR.spendProtected && (metric === METRIC.ABOVE ||
+      (metric === METRIC.EQUAL && currentAdState === 'mixed'))) {
     return {
       ...base,
-      decision: DECISION.ZERO_ORDER_NO_PAUSE,
-      targetState: null,
-      action: null,
-      zeroClick: true,
-      pauseEligible: false,
-      roiTooLow: false,
-      reason: `${evalR.reason}（decision=zero_order_no_pause：0 单不暂停，costCents>0 也不 pause）`,
+      decision: DECISION.SPEND_PROTECTED,
+      reason: `当天全店消耗 ${costCents} 分不足 ${SPEND_FLOOR_CENTS / 100} 元，保持当前状态，不自动暂停`,
     };
   }
 
@@ -273,7 +244,7 @@ function decideAdSwitchAction({
     };
   }
 
-  // 8b) 无消耗门槛：严格高于阈值即继续走正常暂停决策（不再有保护区零动作分支）。
+  // 8b) 达到消耗门槛且严格超标。
 
   if (currentAdState === 'off') {
     return {

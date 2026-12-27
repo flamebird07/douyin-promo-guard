@@ -22,7 +22,7 @@
  * 否则关闭 browser。
  */
 
-const { resolveChengfangRealAllowed, resolveChengfangEnableAllowed } = require('./chengfang-gate');
+const { resolveChengfangRealAllowed, resolveChengfangEnableAllowed, buildChengfangRequestGate } = require('./chengfang-gate');
 const { executeChengfangPause, executeChengfangEnable, V_READ_FAILED, V_PARTIAL_FAILED } = require('./chengfang-executor');
 const { isAfterDailyStart, shanghaiDate, shanghaiWall } = require('../lib/time');
 const { compactUrls } = require('../lib/log');
@@ -31,7 +31,7 @@ const { perOrderDisplayText } = require('./rules');
 /** 生产默认会话开启器：真实乘方管理页（openChengfangShop + 真实控制器）。 */
 async function defaultChengfangOpener({
   loginCfg, shopCfg, restoreControlCheck, onAuthClosedOut,
-  audit, readOnlyStatus, cancelToken, onResource,
+  audit, readOnlyStatus, pauseNavigation, cancelToken, onResource,
 }) {
   const { openChengfangShop, createChengfangController, watchChengfangControlsForManualReview } = require('../adapters/chengfang-reader');
   // fix3：对照店 checkLogin（排除全局误判）与 auth 结案回调由 Monitor 按店铺注入，
@@ -41,10 +41,10 @@ async function defaultChengfangOpener({
   // 未提供时原样为 undefined，由下游各自默认处理（不伪造能力）。
   const { browser, target, account, context, cookieSession } = await openChengfangShop({
     loginCfg, shopCfg, restoreControlCheck, onAuthClosedOut,
-    audit, readOnlyStatus, cancelToken, onResource,
+    audit, readOnlyStatus, pauseNavigation, cancelToken, onResource,
   });
   // 手动恢复包装器在浮层重读时使用 session.audit（chengfang-overlay 诊断），一并透传。
-  const controller = watchChengfangControlsForManualReview(createChengfangController({}), {
+  const controller = watchChengfangControlsForManualReview(createChengfangController({ requirePermit:true }), {
     context, target, shopCfg, loginCfg, audit,
   });
   // context / cookieSession 一并透出：批次结束（浏览器关闭前）用于**本次实际加载的**
@@ -86,8 +86,8 @@ class ChengfangRunner {
     this.audit = p.audit || (() => {});
   }
 
-  async _openSession(pageOpener, shopCfg, loginCfg) {
-    const session = await pageOpener({ loginCfg, shopCfg });
+  async _openSession(pageOpener, shopCfg, loginCfg, opts = {}) {
+    const session = await pageOpener({ loginCfg, shopCfg, ...opts });
     if (!session || !session.page || !session.controller) {
       throw new Error('页面会话不完整（缺 page/controller），拒绝继续');
     }
@@ -311,7 +311,12 @@ class ChengfangRunner {
   /**
    * 真实批次（接入 monitor 主链路）。返回与 Monitor._recordBatch/_summarizeBatch 兼容的批次结果。
    */
-  async executeChengfangBatch({ shopCfg, cycleToken, trigger, pageOpener, loginCfg }) {
+  async executeChengfangBatch(args) {
+    return this._pauseAttempt(args, false);
+  }
+
+  async _pauseAttempt(args, retried) {
+    const { shopCfg, cycleToken, trigger, pageOpener, loginCfg } = args;
     const batchDate = shanghaiDate(this.now());
     const counts = { confirmed: 0, failed: 0, unknown: 0, skipped: 0, cancelled: 0 };
     const base = { kind: 'chengfang-batch', shopId: shopCfg.id, batchDate };
@@ -338,35 +343,55 @@ class ChengfangRunner {
       this.audit({ ...base, step: 'pre-batch-revalidate', ok: false, error: reason, ...(e && e.stuckEvidence ? { stuckEvidence: e.stuckEvidence } : {}) });
       return { outcome: 'blocked', reason, counts, batchDate, error: e };
     }
+    if (fresh.ok === false) {
+      this.audit({ ...base, step: 'pre-batch-revalidate', ok: false, blocked: fresh.blocked, reason: fresh.reason });
+      return { outcome: 'blocked', reason: `操作前重新核实被阻止：${fresh.reason}`, counts, batchDate };
+    }
     const pre = {
       costCents: fresh.cost.valueCents,
       orders: fresh.orders.valueCount,
       businessDate: fresh.cost.businessDate,
       perOrderText: perOrderDisplayText(fresh.cost.valueCents, fresh.orders.valueCount),
     };
-    if (fresh.ok === false) {
-      this.audit({ ...base, step: 'pre-batch-revalidate', ok: false, blocked: fresh.blocked, reason: fresh.reason });
-      return { outcome: 'blocked', reason: `操作前重新核实被阻止：${fresh.reason}`, counts, pre, batchDate };
-    }
-    if (fresh.evaluation.spendProtected === true) {
-      const reason = `操作前重新核实：当天消耗 ${fresh.cost.valueCents} 分 ≤ 5000 分（50 元），按 50 元保护取消暂停（零请求）。${fresh.evaluation.reason}`;
+    const repairing = typeof args.repairPause==='function' && args.repairPause();
+    if (!repairing && fresh.evaluation.spendProtected === true) {
+      const reason = `操作前重新核实：当天消耗 ${fresh.cost.valueCents} 分 低于 ${fresh.evaluation.spendFloorCents / 100} 元，取消暂停（零请求）。${fresh.evaluation.reason}`;
       this.audit({ ...base, step: 'pre-batch-revalidate', ok: true, cancelled: true, spendProtected: true, reason });
       counts.cancelled = 1;
       return { outcome: 'cancelled', reason, counts, pre, batchDate };
     }
-    if (!fresh.evaluation.over) {
+    if (!repairing && !fresh.evaluation.over) {
       const reason = `操作前重新核实：已不超标，取消暂停。${fresh.evaluation.reason}`;
       this.audit({ ...base, step: 'pre-batch-revalidate', ok: true, cancelled: true, reason });
       counts.cancelled = 1;
       return { outcome: 'cancelled', reason, counts, pre, batchDate };
     }
-    this.audit({ ...base, step: 'pre-batch-revalidate', ok: true, stillOver: true, reason: fresh.evaluation.reason });
+    this.audit({ ...base, step: 'pre-batch-revalidate', ok: true, stillOver: fresh.evaluation.over, repairing, reason: fresh.evaluation.reason });
 
     // ── 2) 打开乘方页并执行（executor 内部再做身份核验/每请求门槛/全量回读）──
     let session = null;
     let batchResult = null;
     try {
-      session = await this._openSession(pageOpener, shopCfg, loginCfg);
+      if (cycleToken?.aborted || fresh.cost.businessDate !== batchDate || fresh.orders.businessDate !== batchDate || shanghaiDate(this.now()) !== batchDate) {
+        return { outcome:'blocked_stopped', reason:'巡查停止或已跨日，未执行暂停', counts, batchDate };
+      }
+      // 捕获范围仅限打开页面。在执行器接手之后，不允许通过该分支重新发出请求。
+      try {
+        session = await this._openSession(pageOpener, shopCfg, loginCfg, { pauseNavigation:true, audit:this.audit });
+      } catch (error) {
+        const { readChengfangCleanupEvidence, hasChengfangManualReview } = require('../adapters/chengfang-reader');
+        const cleanup = readChengfangCleanupEvidence(error);
+        const why = String(error.reason || error.message);
+        const transient = /^导航"乘方"未到达管理页（当前 /.test(why) ||
+          why === '浮窗阻断（乘方管理页-子标签等待）：unknown-overlay:1，停止自动操作' ||
+          why === '千川首页未找到唯一可见的乘方导航，未进入计划清单' ||
+          why === '乘方导航已变化，未进入计划清单';
+        if (retried || !transient || !cleanup?.attempted || !cleanup.closed ||
+            cleanup.source !== 'browser.isConnected' || hasChengfangManualReview(shopCfg) ||
+            cycleToken?.aborted || shanghaiDate(this.now()) !== batchDate) throw error;
+        this.audit({ ...base, step:'retry-before-executor', reason:compactUrls(why), attempt:2 });
+        return this._pauseAttempt(args, true);
+      }
       const result = await executeChengfangPause({
         controller: session.controller,
         page: session.page,
@@ -412,7 +437,7 @@ class ChengfangRunner {
    *   threshold_recovery 走值守窗口 dailyStartHour 起；
    *   manual_verify 人工按需验证（无时段门槛，其余门槛照常，fail-closed 不变）。
    */
-  async executeChengfangEnableBatch({ shopCfg, cycleToken, trigger, pageOpener, loginCfg, enableSource = 'daily_schedule' }) {
+  async executeChengfangEnableBatch({ permit, shopCfg, cycleToken, trigger, pageOpener, loginCfg, enableSource = 'daily_schedule' }) {
     const batchDate = shanghaiDate(this.now());
     const counts = { confirmed: 0, failed: 0, unknown: 0, skipped: 0, cancelled: 0 };
     const base = { kind: 'chengfang-enable-batch', shopId: shopCfg.id, batchDate };
@@ -427,15 +452,12 @@ class ChengfangRunner {
     if (src !== 'daily_schedule' && src !== 'threshold_recovery' && src !== 'manual_verify') {
       return { outcome: 'blocked', reason: `未知开启来源 ${JSON.stringify(src)}：拒绝放行`, counts, batchDate, error: null };
     }
-    const w = shanghaiWall(this.now());
-    if (src === 'daily_schedule') {
-      // 2026-11-21：撤除 daily_schedule 的 enableHour 残留门禁。每日开启语义已由
-      // 2026-11-09 定稿（docs/daily-enable-semantics-20261109.md，用户确认）：
-      // 每日 00:05 后首查、暂停才开启、无小时上界（晚开机补检查）——调度器早已按此
-      // 实现（enableHour 不再参与调度），本执行器残留的 07:00 门会在 00:05-07:00
-      // 窗口把"暂停的店"拦成 blocked_window，与定稿直接冲突。真实执行仍受
-      // realMode+enableEnabled+非 dryRun 三重门约束（上方 resolveChengfangEnableAllowed）。
-    } else if (src === 'threshold_recovery' && !isAfterDailyStart(this.now(), dailyStartHour)) {
+    if(pageOpener===defaultChengfangOpener && !require('./enable-flight').isPermit(permit))
+      return {outcome:'blocked',reason:'缺少在途登记许可',counts,batchDate};
+    const gate = buildChengfangRequestGate({config:this.config, nowFn:this.now,
+      stopRequested:()=>false, businessDate:batchDate, action:'enable', enableSource:src})();
+    if (!gate.ok) return {outcome:'blocked_window',reason:gate.reason,counts,batchDate};
+    if (src === 'threshold_recovery' && !isAfterDailyStart(this.now(), dailyStartHour)) {
       const hh = String(dailyStartHour).padStart(2, '0');
       return {
         outcome: 'blocked_window',
@@ -454,7 +476,7 @@ class ChengfangRunner {
     try {
       session = await this._openSession(pageOpener, shopCfg, loginCfg);
       const result = await executeChengfangEnable({
-        controller: session.controller,
+        permit, controller: session.controller,
         page: session.page,
         shopCfg,
         config: this.config,

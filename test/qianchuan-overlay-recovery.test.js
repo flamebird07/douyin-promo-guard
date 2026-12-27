@@ -24,7 +24,6 @@ const {
   watchChengfangControlsForManualReview,
   openChengfangShop,
 } = require('../src/adapters/chengfang-reader');
-const { ensureQianchuanAccountView } = require('../src/adapters/qianchuan-reader');
 const { DataGuardError } = require('../src/lib/errors');
 
 const QC_URL = 'https://qianchuan.jinritemai.com/overall-prom';
@@ -87,6 +86,8 @@ class FakeNode {
   querySelectorAll(sel) { return queryAll(this, sel); }
 
   querySelector(sel) { return queryAll(this, sel)[0] || null; }
+
+  matches(sel) { return sel.split(',').some((choice) => matchSelector(this, choice)); }
 }
 
 function hasClass(node, cls) {
@@ -342,43 +343,6 @@ test('已知介绍浮窗：唯一X可关闭，二次观察消失才算完成', a
   assert.equal(intro.wrap.removed, true);
   const after = runInPage(handleChengfangOverlayInPage, { click: false }, { document: dom.document, url: QC_URL });
   assert.equal(after.state, 'none');
-});
-
-function accountReadinessPage(dom, ready) {
-  const page = makePage({ url: 'https://qianchuan.jinritemai.com/home', dom });
-  const evaluate = page.evaluate;
-  page.evaluate = async (fn, arg) => {
-    if (fn.name === 'readQianchuanAccountViewInPage') {
-      return { href: page.url(), accountContent: ready(), popup: { present: false } };
-    }
-    return evaluate(fn, arg);
-  };
-  return page;
-}
-
-test('千川等待账户卡片时使用通用关闭器，确认浮窗消失后重新取数', async () => {
-  const dom = makeDom();
-  const intro = addIntro(dom.root);
-  const page = accountReadinessPage(dom, () => intro.wrap.removed);
-
-  const result = await ensureQianchuanAccountView(page, { name: '测试店' }, {
-    readinessTimeoutMs: 1000, readinessIntervalMs: 100,
-  });
-
-  assert.deepEqual(result, { switched: false });
-  assert.equal(intro.closes[0].clicked, 1);
-  assert.equal(intro.wrap.removed, true);
-});
-
-test('千川等待账户卡片时遇未知浮窗，停止且不点击跳过', async () => {
-  const dom = makeDom();
-  const modal = addUnknownModal(dom.root);
-  const skip = new FakeNode('button', {}, '跳过');
-  modal.appendChild(skip);
-  const page = accountReadinessPage(dom, () => false);
-
-  await assert.rejects(ensureQianchuanAccountView(page, { name: '测试店' }), /通用浮窗检查受阻/);
-  assert.equal(skip.clicked, 0);
 });
 
 test('点击后未消失：如实失败，不伪造关闭', async () => {
@@ -1059,6 +1023,55 @@ test('普通打开阶段：已知浮窗被有界关闭，未知浮窗零点击',
   await b2.browser.close();
 });
 
+test('普通只读打开：子标签等待中的 :2 双遮罩消失后才继续导航', async () => {
+  const dom = makeDom();
+  const page = makePage({ dom, hasSubTabs: false });
+  const { browser, reviewContext } = makeReviewBrowser(page);
+  const aurora = new FakeNode('div', { class: 'acss-1wxmyce aurora-qc-loading-mask' });
+  const mask = new FakeNode('div', { class: 'mask-jRoEBM' });
+  mask.appendChild(new FakeNode('div', { class: 'content-ZvQzrS', role: 'status' }));
+  let reads = 0;
+  page._accountHook = async () => {
+    reads += 1;
+    if (reads === 1) {
+      dom.root.appendChild(aurora);
+      dom.root.appendChild(mask);
+    }
+  };
+  const evaluate = page.evaluate.bind(page);
+  let navigatedWithMasks = false;
+  page.evaluate = async (fn, arg) => {
+    if (fn.name === 'navigateChengfangPlanViewInPage') {
+      navigatedWithMasks = !!(aurora.parentElement || mask.parentElement);
+      page._hasSubTabs = true;
+    }
+    return evaluate(fn, arg);
+  };
+  const audits = [];
+  try {
+    const opened = await openChengfangShop({
+      shopCfg: { id: 'overlay-normal-open-loading-pair' },
+      loginCfg: {},
+      readOnlyStatus: true,
+      openHome: async () => ({ browser, context: reviewContext, target: page, cookieSession: null }),
+      sessionCheckpoint: async () => ({ saved: false, skipped: true, reason: 'test' }),
+      audit(event) {
+        audits.push(event);
+        if (event.result === 'transient-reread' && event.reason.includes('unknown-overlay:2')) {
+          removeNode(aurora);
+          removeNode(mask);
+        }
+      },
+    });
+    assert.equal(opened.account.hasSubTabs, true);
+    assert.equal(navigatedWithMasks, false);
+    assert.equal(aurora.clicked + mask.clicked, 0);
+    assert.equal(audits.filter((event) => event.result === 'transient-reread').length, 1);
+  } finally {
+    await browser.close();
+  }
+});
+
 test('子标签 ready 不是浮窗消失的证明：就绪后的未知浮窗仍阻断', async () => {
   const dom = makeDom();
   const page = makePage({ dom });
@@ -1082,6 +1095,74 @@ test('子标签 ready 不是浮窗消失的证明：就绪后的未知浮窗仍�
     sessionCheckpoint: async () => ({ saved: false, skipped: true, reason: 'test' }),
   }), /浮窗阻断/);
   await browser.close();
+});
+
+test('只读子标签等待：仅单一空壳 Aurora 遮罩可使用追加重读预算', async (t) => {
+  const cases = [
+    { name: '第 3 秒后消失才继续导航', changeAt: 13, cleared: true, extra: 2 },
+    { name: '持续至第 6 秒仍阻断', reason: /unknown-overlay:1/, extra: 10 },
+    { name: '追加过程中出现第二个未知遮罩即阻断', changeAt: 12, secondMask: true, reason: /unknown-overlay:2/, extra: 1 },
+    { name: '同类遮罩带内容即阻断', nonEmpty: true, reason: /unknown-overlay:1/, extra: 0, base: 0 },
+    { name: '执行打开保留原有预算', readOnly: false, reason: /unknown-overlay:1/, extra: 0 },
+    { name: '追加等待受子标签阶段截止时间限制', probeDelay: 11850, reason: /unknown-overlay:1/, extra: 1, finalWait: 150 },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.name, async (tt) => {
+      let now = 100000;
+      tt.mock.method(Date, 'now', () => now);
+      const dom = makeDom();
+      const page = makePage({ dom });
+      const { browser } = makeReviewBrowser(page);
+      const mask = new FakeNode('div', { class: 'acss-1wxmyce aurora-qc-loading-mask' },
+        scenario.nonEmpty ? '加载中' : '');
+      const otherMask = new FakeNode('div', { class: 'unknown-mask' });
+      const audits = [];
+      const waits = [];
+      let probes = 0;
+      let navigation = 0;
+      page._accountHook = async () => {
+        if (mask.parentElement === null && probes === 0) dom.root.appendChild(mask);
+      };
+      page.waitForTimeout = async (ms) => { waits.push(ms); now += ms; };
+      const evaluate = page.evaluate.bind(page);
+      page.evaluate = async (fn, args) => {
+        if (fn === handleChengfangOverlayInPage && mask.parentElement) {
+          probes += 1;
+          assert.equal(args.click, false);
+          if (probes === 1) now += scenario.probeDelay || 0;
+          if (probes === scenario.changeAt) {
+            if (scenario.secondMask) dom.root.appendChild(otherMask);
+            else dom.root.removeChild(mask);
+          }
+        }
+        if (fn.name === 'navigateChengfangPlanViewInPage') {
+          assert.equal(mask.parentElement, null);
+          navigation += 1;
+        }
+        return evaluate(fn, args);
+      };
+      const opening = openChengfangShop({
+        shopCfg: { id: 'overlay-aurora-tab-wait' },
+        loginCfg: {},
+        audit: (entry) => audits.push(entry),
+        readOnlyStatus: scenario.readOnly !== false,
+        openHome: async () => ({ browser, target: page, context: {}, cookieSession: null }),
+        sessionCheckpoint: async () => ({ saved: false, skipped: true }),
+      });
+      try {
+        if (scenario.cleared) assert.equal((await opening).account.hasSubTabs, true);
+        else await assert.rejects(opening, scenario.reason);
+        assert.equal(navigation, scenario.cleared ? 1 : 0);
+        assert.equal(mask.clicked + otherMask.clicked, 0);
+        assert.equal(audits.filter((entry) => entry.result === 'transient-reread').length, scenario.base ?? 10);
+        assert.equal(audits.filter((entry) => entry.result === 'transient-extension-reread').length, scenario.extra);
+        assert.equal(audits.some((entry) => entry.result === 'transient-extension-cleared'), Boolean(scenario.cleared));
+        if (scenario.finalWait) assert.equal(waits.at(-1), scenario.finalWait);
+      } finally {
+        await browser.close();
+      }
+    });
+  }
 });
 
 // ── 6) 真实脱敏 DOM 形状回归（F1-R5：分类回归补修）─────────────────────
@@ -1259,4 +1340,59 @@ test('实现无模型/网络运行依赖（纯页面探针 + mock 即可运行�
   const page = makePage({ dom });
   assert.equal(typeof page.evaluate, 'function');
   assert.equal(runInPage(handleChengfangOverlayInPage, { click: false }, { document: dom.document, url: QC_URL }).trusted, true);
+});
+
+test('发布导航仅在同账号首页恢复一次，直达后再次核验，暂停或身份变化立即阻断', async t => {
+  const home = 'https://qianchuan.jinritemai.com/home';
+  const manager = require('../plan-publisher/shop-profile.cjs').managementUrlFor({accountId:ACCOUNT});
+  for (const mode of ['missing','stuck','paused','paused-after','drift','foreign','redirect','wrong-header','unknown-overlay','no-account','cancelled']) {
+    await t.test(mode, async () => {
+      const page = makePage({url:mode==='foreign'?'https://example.org/home':home});
+      const { browser, reviewContext } = makeReviewBrowser(page);
+      let visits=0, checks=0;
+      page.removeListener=()=>{};
+      const evaluate=page.evaluate;
+      page.evaluate=async(fn,arg)=>{
+        if(fn.name==='findOverallNavigationInPage')return true;
+        if(fn.name==='handleChengfangOverlayInPage' && mode==='unknown-overlay')return {trusted:true,state:'blocked',blockers:['unknown']};
+        return evaluate(fn,arg);
+      };
+      if(mode==='wrong-header')page._header.accountId='9999999999999999';
+      page.waitForFunction=async()=>{if(mode!=='stuck')throw Error('timeout')};
+      page.goto=async(url)=>{
+        assert.equal(url,manager);
+        visits++;
+        page._url=mode==='redirect'?home:url;
+        if(mode==='drift')page._header.accountId='9999999999999999';
+      };
+      const task=openChengfangShop({
+        loginCfg:{},shopCfg:{id:'fixture-'+mode,accountId:mode==='no-account'?null:ACCOUNT},
+        readOnlyStatus:true, cancelToken:{cancelled:mode==='cancelled'},
+        publisherManagementUrl:()=>{checks++;return mode==='paused'||(mode==='paused-after'&&checks===2)?null:manager},
+        openHome:async()=>({browser,context:reviewContext,target:page}),
+        sessionCheckpoint:async()=>({saved:false}),
+      });
+      if(['missing','stuck'].includes(mode)){
+        const result=await task;
+        assert.equal(result.account.accountId,ACCOUNT);
+        assert.equal(result.account.hasSubTabs,true);
+        assert.equal(checks,2);
+        await browser.close();
+      }else await assert.rejects(task);
+      assert.equal(visits,['missing','stuck','paused-after','drift','redirect'].includes(mode)?1:0);
+      assert.equal(browser.isConnected(),false);
+    });
+  }
+});
+
+test('已识别的空白加载罩可在子标签总时限内等待超过6秒，期间没有点击',async t=>{
+  let now=100000;
+  t.mock.method(Date,'now',()=>now);
+  const dom=makeDom(),page=makePage({dom});
+  const mask=dom.root.appendChild(new FakeNode('div',{class:'aurora-qc-loading-mask'}));
+  page.waitForTimeout=async ms=>{now+=ms;if(now>=108000&&mask.parentElement)dom.root.removeChild(mask);};
+  const result=await dismissKnownChengfangOverlays({page,auroraTabDeadline:now+14000,auroraBudgetMs:12000});
+  assert.equal(result.state,'none');
+  assert.equal(mask.clicked,0);
+  assert(now>=108000 && now<114000);
 });

@@ -46,7 +46,7 @@ async function waitGated(clock, label, timeout = 3000) {
 function buildMonitor({ dataDir, clock, enableHour = 19, readState }) {
   const cfgResult = makeCfgResult({
     shops: [{ id: 'shop-a', name: 'shop-a', cookieFile: 'shop-a', accountId: null, enabled: true }],
-    monitor: { legacyWholeShopCloseEnabled: true, chengfang: { scope: ['全店托管', '商品自选'], enableHour, enableSchedulerEnabled: true } },
+    monitor: { legacyWholeShopCloseEnabled: true, chengfang: { scope: ['全店托管', '商品自选'], firstCheckMinuteOfDay: enableHour * 60, enableSchedulerEnabled: true } },
   });
   return new Monitor(cfgResult, null, {
     dataDir, nowFn: clock.nowFn, delayFn: clock.delayFn,
@@ -146,23 +146,19 @@ test('R4 全部 success 后登记次日 enableHour（重试链终止）', async 
   monitor.stopEnableScheduler({ byUser: false, reason: 'test-cleanup' });
 });
 
-test('R5 跨日不补开：重试链跨过午夜后自然停止，次日凌晨记昨日 missed、等次日窗口', async () => {
+test('R5 跨日不补开：午夜停止昨日的重试，等待当日配置的首查时刻', async () => {
   const dataDir = makeTempDir('s10b-');
   const clock = miniClock(shanghaiMs('2026-09-29', '23:55'));
-  const monitor = buildMonitor({ dataDir, clock }); // 恒 failed
+  const monitor = buildMonitor({ dataDir, clock });
   monitor.startEnableScheduler();
-  await waitGated(clock, 'registered');
-  assert.ok(/2026-09-30T11:00:00\.000Z$/.test(monitor._enableSchedule.nextRunAt), `23:55 注册：当日 19:00 已过 → 应登记次日 19:00（=2026-09-30T11:00Z），实际 ${monitor._enableSchedule.nextRunAt}`);
-  // 次日推进：00:00（凌晨段）→ 应记昨日(09-29) missed 并等 19:00
-  clock.wake(5 * MIN); // → 09-30 00:00
+  await waitGated(clock, '首次补查失败');
+  assert.equal(decides(dataDir),1);
+  assert.equal(Date.parse(monitor._enableSchedule.nextRunAt),shanghaiMs('2026-09-30','00:00'));
+  clock.wake(5 * MIN);
   await waitGated(clock, 'midnight');
-  const decidesBefore = decides(dataDir);
-  assert.equal(decidesBefore, 0, '凌晨段不得执行开启（不补开）');
-  const es = monitor.getStatus().monitor.enableScheduler;
-  assert.match(es.lastMissedReason || '', /2026-09-29.*错过|错过.*2026-09-29|不擅自补开/, `missed 原因须指向昨日，实际 ${JSON.stringify(es.lastMissedReason)}`);
-  assert.equal(monitor._enableSchedule.lastMissedDate, '2026-09-29', '内部去重标记应为昨日');
-  assert.ok(/2026-09-30T11:00:00\.000Z$/.test(monitor._enableSchedule.nextRunAt), `凌晨等待目标=当日 19:00，实际 ${monitor._enableSchedule.nextRunAt}`);
-  monitor.stopEnableScheduler({ byUser: false, reason: 'test-cleanup' });
+  assert.equal(decides(dataDir),1,'不跨日重试');
+  assert.equal(Date.parse(monitor._enableSchedule.nextRunAt),shanghaiMs('2026-09-30','19:00'));
+  monitor.stopEnableScheduler({ byUser:false });
 });
 
 test('R6 手动验证不改自动排程（含重试点场景）', async () => {

@@ -179,6 +179,7 @@ function strictZeroConsumptionProof(p) {
     && p.manualUnresolved === 0 && p.plansContainsNumber === false && p.confirmationConsumptionsRecorded === false;
 }
 
+const FLIGHT_CANCEL = 'scheduled-policy-drift-before-initial:shop-missing-from-current-config';
 const SCHEDULED_RUN_ORIGIN_RE = /^plan-scheduler-(\d{4}-\d{2}-\d{2})-[0-9a-f]{16}$/;
 
 // 历史确认日期必须是真实日历日期：先 ISO 形状，再按 UTC 解析，最后回读 ISO 日期
@@ -214,7 +215,7 @@ const R16B_READBACK_CONVERGENCE_REASON = 'management-row-or-required-fields-time
 // A failed page-size read after submission can hide an existing plan.
 // Only the same frozen confirmation and verified live row may close it.
 const R16_READBACK_CONVERGENCE_REASONS = Object.freeze([
-  R16_READBACK_CONVERGENCE_REASON, R16B_READBACK_CONVERGENCE_REASON, 'management-row-read-failed',
+  R16_READBACK_CONVERGENCE_REASON, R16B_READBACK_CONVERGENCE_REASON, 'management-row-read-failed', 'prior-incomplete', 'prior-scan-unreadable',
 ]);
 const isReadbackConvergenceReason = (v) => R16_READBACK_CONVERGENCE_REASONS.includes(String(v == null ? '' : v));
 
@@ -236,10 +237,10 @@ function createDailyRunner(o = {}) {
   const flightDir = opts.flightDir || (path.resolve(configFile) === DEFAULT_CONFIG_FILE
     ? path.join(RUNNER_DIR,'..','data') : null);
   const flight = flightDir ? new (require('../src/engine/enable-flight').EnableFlight)(flightDir,opts.nowMs || Date.now) : null;
-  const readFresh = () => {
+  const readFresh = (includePending=false) => {
     const c = readDailyConfig(configFile);
     // A paused shop can publish. Never race a dispatched enable of uncertain outcome.
-    if (c.ok && flight) {
+    if (c.ok && flight && !includePending) {
       try {
         c.value.shops = c.value.shops.filter(shop=>!flight.status(String(shop.id ?? shop.name)).pending);
       } catch (_) { return {ok:false,reasons:['enable-flight-unreadable']}; }
@@ -385,7 +386,8 @@ function createDailyRunner(o = {}) {
   // 供同步钩子做账号精确绑定（缺/漂移一律 applied:false 保持 unknown）。
   const runAccountByRunId = new Map();
   const shopNameOf = (shopId) => {
-    const c = readFresh();
+    // Recording a proven pre-submit cancellation needs identity, not dispatch permission.
+    const c = readFresh(true);
     if (!c.ok) return null;
     const s = c.value.shops.find((x) => String(x.id != null ? x.id : x.name) === String(shopId));
     return s ? String(s.name) : null;
@@ -736,7 +738,7 @@ function createDailyRunner(o = {}) {
       .filter((k) => {
         const e = rec0.entries[k];
         if (!e) return false;
-        if (e.status === 'unknown' && String(e.reason || '').startsWith('prepare-stopped:')) return true;
+        if (e.status === 'unknown' && (String(e.reason || '').startsWith('prepare-stopped:') || e.reason === FLIGHT_CANCEL)) return true;
         // R13：唯一精确已知的 exception reason（简尚 2026-10-25 20:07 实录）同样进入本支路：
         // 首份、从未冻结、attempts 原始缺失，耐久重证必然失败后由显式首份 NP 恢复窄收口；
         // 逐字整串比对，任何其它 scheduled-run-exception:* 不匹配、仍走 canonical F1 严格拒绝。
@@ -746,7 +748,9 @@ function createDailyRunner(o = {}) {
         return e.status === 'preparation-stopped' && e.recoveredBy === 'run-recovery-preparation-closure';
       });
     if (stopCandidates.length > 0) {
-      if (typeof deps.reproveDurablePreparationStopped !== 'function' || typeof deps.currentSourceHash !== 'function'
+      const canceled = rec0.entries[stopCandidates[0]].reason === FLIGHT_CANCEL;
+      const reprove = canceled ? deps.recoverLocalPreparation : deps.reproveDurablePreparationStopped;
+      if (typeof reprove !== 'function' || typeof deps.currentSourceHash !== 'function'
         || typeof schedulerModule.acquireProcessLock !== 'function' || typeof schedulerModule.saveLedger !== 'function'
         || typeof schedulerModule.countSuccessEntries !== 'function') {
         return fail('recovery-reprove-capability-unavailable');
@@ -758,7 +762,15 @@ function createDailyRunner(o = {}) {
       if (entry.confirmationId != null || entry.planId != null || entry.manifestHash != null || entry.nonce != null || entry.frozen) {
         return fail('recovery-stop-entry-artifacts-present');
       }
-      let reproof = await deps.reproveDurablePreparationStopped(shopLike, businessDate, { ...stateOverride, planNumber: planNo });
+      let reproof = await reprove(shopLike, businessDate, { ...stateOverride, planNumber: planNo, existingClosureOnly:true });
+      if (canceled) {
+        const f = reproof?.preparationClosure, d = f?.policyCancel?.frozenDisposition;
+        if (!reproof?.alreadyClosed || f?.source !== 'scheduled-policy-cancel-before-initial' ||
+            f.reason !== FLIGHT_CANCEL || f.policyCancel?.kind !== 'pre-initial-policy-cancel' ||
+            d?.clicked !== false || d.consumed !== false || d.planNumber !== planNo || d.businessDate !== businessDate ||
+            !d.confirmationId || !d.manifestHash || !(Date.parse(f.closedAt) <= Date.parse(entry.at)))
+          return fail('recovery-cancel-unproven');
+      }
       // R12：首份、从未进入 publish 的 preparing + attempts **原始缺失**（简尚 2026-10-25 实录）
       // 无法被 reproveDurablePreparationStoppedClose 收口（active 仍 preparing、attempts 文件不存在）。
       // 仅当耐久重证未成立、份号确为第 1 份、且显式恢复能力可用时，走**显式正面证明恢复** helper
@@ -1292,6 +1304,7 @@ function createDailyRunner(o = {}) {
       const unknowns = entries.filter(e => e?.status === 'unknown');
       if (unknowns.length !== 1 || entries.some(e => !['success', 'unknown'].includes(e?.status))) continue;
       const entry = unknowns[0];
+      if (entry.reason === FLIGHT_CANCEL) { await recoverShopDay(id,date); continue; }
       const todayReadback = isReadbackConvergenceReason(entry.reason);
       const priorGate = entry.reason === 'read-only-recovery-required' && entry.planNumber === 1
         && rec.plans === 0 && entries.length === 1;

@@ -76,5 +76,15 @@ test('窄屏不溢出，旧开启不能覆盖未确认暂停，忙碌不冒充�
   await page.reload();
   await page.getByText('上次暂停',{exact:true}).waitFor({timeout:2500});
   assert.match(await page.locator('#shopBody').innerText(),/上次 33.96 元/);
+  state.snapshotSequence++;
+  state.shops[0].batchToday.lastRuns=[{outcome:'partial',at:'2026-12-25T04:55:00Z',allEnabledConfirmed:false}];
+  Object.assign(row,{adState:'mixed',adStale:false,adStateObservedAt:state.snapshotAt,previousReading:null,enableFlight:{pending:true},
+    planStatesByView:{'全店托管':{on:1,off:0,unknown:0},'商品自选':{on:0,off:62,unknown:0}},
+    planPublish:{enabled:true,target:4,success:0,overall:'blocked',reason:'登录失效'}});
+  await page.reload();
+  await page.getByText('1 开 / 62 关',{exact:true}).waitFor({timeout:3000});
+  const compact=await page.locator('#shopBody').innerText();
+  assert.match(compact,/等待开启核验/);
+  assert.doesNotMatch(compact,/开启未确认|登录失效|在途未决/);
   assert.deepEqual(errors,[]);
 });

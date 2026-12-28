@@ -747,6 +747,9 @@ test('scheduled readback tick converges today, releases only a proven prior-day 
     { name: 'prior-day identity timeout without a reopen table', date: prior, read: 'unique', omitReopen: true, reason: 'management-identity-hydrate-timeout', expected: 'success', publishes: 1 },
     { name: 'prior-day verified submission without optional reopen table', date: prior, read: 'unique', omitReopen: true, reason: 'management-row-read-failed', expected: 'success', publishes: 1 },
     { name: 'prior-day row timeout without a reopen table', date: prior, read: 'unique', omitReopen: true, expected: 'success', publishes: 1 },
+    { name: 'same-day unreadable multi-page receipt verified with no resubmit', date: DATE, read:'unique', omitReopen:true, reason:'prior-scan-unreadable', expected:'success', publishes:0 },
+    { name: 'same-day incomplete multi-page receipt verified without republishing', date: DATE, read:'unique', omitReopen:true, reason:'prior-incomplete', expected:'success', publishes:0 },
+    { name: 'incomplete multi-page receipt still refuses duplicate rows', date: DATE, read:'duplicate', reason:'prior-incomplete', expected:'unknown', publishes:0 },
     { name: 'same-day row timeout without a reopen table', date: DATE, read: 'unique', omitReopen: true, expected: 'success' },
     { name: 'prior-day timeout still requires a unique row', date: prior, read: 'duplicate', omitReopen: true, expected: 'unknown' },
     { name: 'prior-day timeout rejects malformed reopen table', date: prior, read: 'unique', malformedReopen: true, expected: 'unknown' },
@@ -794,7 +797,7 @@ test('scheduled readback tick converges today, releases only a proven prior-day 
       const published = { publishedIds: c.durable ? frozen.productIds : [], plans: c.durable ? [{ planId: RB_PLAN_ID, date: c.date }] : [] };
       if (c.todayPublished) published.plans.push({ planId: '987654321099', date: DATE });
       writeJson(publishedFile, published);
-      const reason = c.date === DATE ? RB_NEW_REASON : gate;
+      const reason = c.date === DATE ? (c.reason || RB_NEW_REASON) : gate;
       const at = new Date(T0).toISOString();
       const original = { status: 'unknown', plans: 0, lastAt: at, error: 'unknown:' + reason,
         entries: { 1: { planNumber: 1, status: 'unknown', reason, at } } };
@@ -1005,10 +1008,10 @@ test('全局选品数在巡查重建店铺后传入每次自动派发，保留 R
 });
 
 test('发布后回读失败仅按精确原因核销已验证的成功记录，零派发', async () => {
-  for (const reason of ['management-row-read-failed', 'management-row-read-failed-extra']) {
+  for (const reason of ['management-row-read-failed', 'management-row-read-failed-extra', 'prior-incomplete', 'prior-incomplete-extra']) {
     const fx = makeRecoveryEnv(reason, {});
     const result = await fx.runner.recoverShopDay('jianshang', DATE);
-    assert.equal(result.ok, reason === 'management-row-read-failed', JSON.stringify(result));
+    assert.equal(result.ok, ['management-row-read-failed','prior-incomplete'].includes(reason), JSON.stringify(result));
     assert.equal(fx.spy.calls.runPlan.length, 0);
   }
 });
@@ -1187,4 +1190,25 @@ test('已超标店逐份确认暂停，最后一份核验失败保留成功回�
   assert.equal(r.plans,3);assert.equal(r.entries[3].status,'success');
   assert.equal(r.entries[3].postPublishPause.confirmed,false);
   assert.deepEqual(f.reviews().map(x=>x.shop),['jin']);
+});
+test('开启与提交前取消重叠，只有同店同日完整零消费证据可纠正未知',async()=>{
+ const env=makeEnv(),spy=makeSpyDeps({}),date=realScheduler.shanghaiParts(T0).date;
+ env.writeCfg();
+ const reason='scheduled-policy-drift-before-initial:shop-missing-from-current-config';
+ const fact={status:'preparationClosed',phase:'preparing',runId:'plan-scheduler-'+date+'-abcdefabcdefabcd',shop:SHOPS[2].name,
+  accountId:SHOPS[2].accountId,businessDate:date,planNumber:1,closedAt:new Date(T0-300).toISOString(),source:'scheduled-policy-cancel-before-initial',reason,
+  zeroConsumptionProof:{initialConsumptions:0,finalConsumptions:0,reopenConsumptions:0,manualUnresolved:0,plansContainsNumber:false,confirmationConsumptionsRecorded:false},
+  policyCancel:{kind:'pre-initial-policy-cancel',frozenDisposition:{clicked:false,consumed:false,confirmationId:'cid',manifestHash:'hash',businessDate:date,planNumber:1}}};
+ spy.deps.recoverLocalPreparation=async(s,d,o)=>({ok:true,alreadyClosed:o.existingClosureOnly,status:fact.status,preparationClosure:fact,sourceHash:'a'.repeat(64)});
+ spy.deps.currentSourceHash=()=> 'a'.repeat(64);
+ const r=makeRunner(env,spy,{ms:T0});
+ writeJson(r.ledgerFile,{days:{[date]:{shops:{jianshang:{plans:0,status:'unknown',entries:{1:{planNumber:1,status:'unknown',at:new Date(T0).toISOString(),reason}}}}}}});
+ const recover=()=>r.recoverShopDay('jianshang',date);
+ const before=fs.readFileSync(r.ledgerFile,'utf8');
+ fact.policyCancel.frozenDisposition.clicked=true;assert.equal((await recover()).ok,false);
+ fact.policyCancel.frozenDisposition.clicked=false;fact.zeroConsumptionProof.initialConsumptions=1;
+ assert.equal((await recover()).ok,false);assert.equal(fs.readFileSync(r.ledgerFile,'utf8'),before);
+ fact.zeroConsumptionProof.initialConsumptions=0;
+ const result=await recover();assert.equal(result.ok,true,result.reason);assert.equal(result.rec.entries[1].status,'preparation-stopped');
+ assert.equal(spy.calls.runPlan.length,0);
 });

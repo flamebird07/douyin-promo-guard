@@ -98,3 +98,14 @@ test('仅暂停店的发布需复核，后到回执跨重启保留，不改变�
   m.joinShopNow=async()=>({ok:true,status:'ok',outcome:'all_paused_confirmed'});
   await m._reviewPublished(1);assert.equal(f.reviews().length,0);assert.throws(()=>permit());
 });
+test('仅原执行器核实未生效的商品可登记第二次，同次重复、扩围、暂停后均拒绝',t=>{
+ const {f,permit}=fixture(t), p=permit();
+ const retry=(stage,ids=['1'])=>p.dispatch({ok:true,pageAccountId:'1'},'商品自选',ids,stage,1);
+ send(p);
+ assert.throws(()=>retry('confirm'));
+ assert.throws(()=>retry('click',['1','2']));
+ retry('click');assert.throws(()=>retry('click'));retry('confirm');
+ assert.throws(()=>retry('confirm'));assert.ok(p.finish(done));
+ const q=permit();send(q);f.pause('a');
+ assert.throws(()=>q.dispatch({ok:true,pageAccountId:'1'},'商品自选',['1'],'click',1));
+});

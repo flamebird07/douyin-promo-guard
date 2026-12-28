@@ -123,7 +123,7 @@ class EnableFlight {
         state.generation===first.generation,'开启许可已撤销或跨日');
     };
     const permit={
-      dispatch:(identity,view,plans,stage)=>this.transaction(db=>{
+      dispatch:(identity,view,plans,stage,retryAttempt=0)=>this.transaction(db=>{
         current(db);
         const found=String(identity?.pageAccountId||'');
         check(identity?.ok && found && (!account || String(account)===found) && (!bound || found===bound),'开启账户不一致或缺失');
@@ -131,9 +131,16 @@ class EnableFlight {
           plans.every(x=>typeof x==='string' && x.trim()) && ['click','confirm'].includes(stage),'派发目标不完整');
         if(!started) db.prepare("INSERT INTO flight VALUES(?,?,?,?,?,'pending',?)").run(id,shop,day,first.generation,found,this.now());
         else check(db.prepare("SELECT 1 FROM flight WHERE id=? AND status='pending'").get(id),'在途登记失效');
+        // The executor only marks its existing, freshly rechecked second attempt.
+        // Keep the original evidence. Never allow duplicate dispatch within either attempt.
+        check(retryAttempt===0 || (retryAttempt===1 && view==='商品自选'),'无效开启重试');
+        const prefix=retryAttempt ? 'retry-' : '';
+        const recorded=db.prepare('SELECT 1 FROM dispatch WHERE id=? AND view=? AND plan=? AND stage=?');
         for(const plan of plans) {
-          if(stage==='confirm') check(db.prepare("SELECT 1 FROM dispatch WHERE id=? AND view=? AND plan=? AND stage='click'").get(id,view,plan),'缺少派发登记');
-          db.prepare('INSERT INTO dispatch VALUES(?,?,?,?,?)').run(id,view,plan,stage,this.now());
+          if(retryAttempt) check(recorded.get(id,view,plan,'click'),'缺少首次开启登记');
+          if(stage==='confirm') check(recorded.get(id,view,plan,prefix+'click'),'缺少派发登记');
+          check(!recorded.get(id,view,plan,prefix+stage),'该次开启已登记，禁止重复派发');
+          db.prepare('INSERT INTO dispatch VALUES(?,?,?,?,?)').run(id,view,plan,prefix+stage,this.now());
         }
         bound=found;
         started=true;

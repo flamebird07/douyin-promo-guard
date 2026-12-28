@@ -1473,8 +1473,10 @@ test('a disabled batch button preserves proven bindings and replaces only fully 
 test('发布后回读：普通计划也逐页核对，第二页精确命中，跨页同名拒绝', async () => {
   const accountId = wf.BUSINESS.accountId;
   const ids = Array.from({length:101}, (_,i)=>String(1880000000000000+i));
+  let incomplete=0, reloads=0, stale=false, waits=0;
   let n, duplicate = false, mounted = false;
   const managerPage = {
+    reload: async () => { reloads++; n=1; mounted=false; },
     goto: async () => { n = 1; mounted = false; },
     evaluate: async (fn, arg) => {
       if (typeof fn === 'string') return {clicked:true};
@@ -1485,6 +1487,7 @@ test('发布后回读：普通计划也逐页核对，第二页精确命中，�
       if (fn === rp.readManagementRowsInPage) {
         assert.equal(arg.scan,true);
         const rows = n===2 || duplicate ? [completeRow({planId:keys[0]})] : [];
+        if(rows.length && incomplete>0){rows[0].roi=null;incomplete--;}
         return {accountId, ids:keys, rows, rowCount:rows.length};
       }
       throw Error(fn.name);
@@ -1496,16 +1499,46 @@ test('发布后回读：普通计划也逐页核对，第二页精确命中，�
     createPlanController:()=>({
       switchView:async({tab})=>{ assert.equal(tab,'商品自选'); mounted=true; return {clicked:true}; },
       preparePlanList:async()=>{ assert.equal(mounted,true); return {hasNext:true}; },
-      clickNextPage:async()=>{n++;return {clicked:true}},
+      clickNextPage:async()=>{
+        if(stale) {stale=false;throw Object.assign(Error('分页总数不同步'),{paginationMetrics:{total:101,planRows:2}});}
+        n++;return {clicked:true}},
     }),
-    managementTabSettleTimeoutMs:2000, context:{},dayState:{},publishedIds:new Set(),attemptedSet:new Set(),hints:{},
+    waitForCountSync:async ms=>{waits++;assert.equal(ms,60000);},managementTabSettleTimeoutMs:2000, context:{},dayState:{},publishedIds:new Set(),attemptedSet:new Set(),hints:{},
   });
   const hit = await d.readManagementRow({planName:PLAN_NAME,accountId});
   assert.equal(hit.planId,ids[100],JSON.stringify(hit));
   assert.equal(hit.uniqueRow,true);
+  incomplete=1;
+  assert.equal((await d.readManagementRow({planName:PLAN_NAME,accountId})).planId,ids[100]);
+  assert.equal(reloads,1);
+  incomplete=2;
+  assert.equal((await d.readManagementRow({planName:PLAN_NAME,accountId})).reason,'prior-incomplete');
+  assert.equal(reloads,2);
+  stale=true;
+  assert.equal((await d.readManagementRow({planName:PLAN_NAME,accountId})).planId,ids[100]);
+  assert.equal(waits,1);
+  // The first reload fills the missing row fields, but the count is still stale.
+  const originalReload=managerPage.reload;
+  incomplete=1;
+  // Make the first-page row match, so the first pass fails before advancing.
+  let phase=0;
+  const read=managerPage.evaluate;
+  managerPage.evaluate=async(fn,arg)=>{
+    const snap=await read(fn,arg);
+    if (phase===0 && fn===rp.readManagementRowsInPage && n===1) {
+      incomplete=0;
+      return {...snap,rowCount:1,rows:[completeRow({planId:ids[0],roi:null})]};
+    }
+    return snap;
+  };
+  managerPage.reload=async()=>{await originalReload();if(++phase===1)stale=true;};
+  assert.equal((await d.readManagementRow({planName:PLAN_NAME,accountId})).planId,ids[100]);
+  assert.equal(waits,2);
+  assert.equal(phase,2);
   duplicate=true;
   const fail = await d.readManagementRow({planName:PLAN_NAME,accountId});
   assert.equal(fail.reason,'prior-duplicate');
+  assert.equal(reloads,5);
 });
 
 test('发布后分页读取异常最多刷新一次，连续异常仍保留未知', async () => {

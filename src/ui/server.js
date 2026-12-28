@@ -499,7 +499,7 @@ function renderShops(rows, patrol) {
     if (flight.pending || flight.held || flight.error) {
       var guard = document.createElement('div');
       guard.className = flight.pending || flight.error || !flight.confirmed ? 'bad' : 'muted';
-      guard.textContent = flight.error || (flight.pending ? '开启在途未决 · 禁止重发' :
+      guard.textContent = flight.error || (flight.pending ? '开启待核验' :
         flight.confirmed ? '已暂停 · 费比低于阈值后复核恢复' : '暂停待核验 · 禁止开启');
       td2.appendChild(guard);
     }
@@ -512,7 +512,7 @@ function renderShops(rows, patrol) {
     }
     if (partial) {
       var warning = document.createElement('div');
-      warning.className = uncertain || flight.pending ? 'bad' : 'muted';
+      warning.className = flight.pending ? 'full' : uncertain ? 'bad' : 'muted';
       warning.textContent = (uncertain || flight.pending ? '' : '历史记录 · ') + (last.allEnabledConfirmed === undefined ? '暂停' : '开启') + '未确认 · ' + shortTime(last.at);
       warning.title = last.reason || '';
       td2.appendChild(warning);
@@ -935,7 +935,11 @@ function renderShops(rows, patrol) {
     else if (s.balanceExpired) { tdBal.title = '上次余额 · ' + shortTime(s.balanceAt); lineIn(tdBal,'上次余额'); }
     if (s.requiresLogin || actBusy) lineIn(td1,tdAct.textContent.split('（')[0],s.requiresLogin?'bad':'ok');
     if (s.review) lineIn(td1,s.review,'bad');
-    if (!s.costPreview && s.costCents>0 && s.spendProtected && s.spendFloorCents > 0) lineIn(td4,'未达暂停门槛');
+    if (!uncertain && s.adState === 'mixed' && s.planStatesByView) {
+      var totals = Object.values(s.planStatesByView).reduce(function(a,c) {return [a[0]+c.on,a[1]+c.off,a[2]+c.unknown];},[0,0,0]);
+      lineIn(td2,totals[0]+' 开 / '+totals[1]+' 关'+(totals[2]?' / '+totals[2]+' 待核验':''));
+    }
+    if (!s.costPreview && (s.over || s.orders===0) && s.costCents>0 && s.spendProtected && s.spendFloorCents > 0) lineIn(td4,'未达暂停门槛');
     var stampAt = s.ratioAsOf || old && old.costFetchedAt || rh.lastSuccessAt;
     var whenRead = stampAt ? shortTime(stampAt).slice(6,11) : '';
     var readProblem = rh.lastOutcome === 'failure' || s.displayError || s.readError;
@@ -951,7 +955,12 @@ function renderShops(rows, patrol) {
       else if (pp.lastStatus === 'in-progress' || pp.lastStatus === 'in_progress') lineIn(tdPub,'发布中','ok');
       else if (pp.lastStatus === 'failed-permanent') lineIn(tdPub,'已封存','bad');
       else if (pp.lastStatus === 'unsubmitted' || pp.overall === 'unsubmitted' && okN < tgt) lineIn(tdPub,'待重试');
-      else if (pp.overall === 'pending' && !okN) lineIn(tdPub,'排队中');
+      else if (okN<tgt && pp.lastStatus !== 'unknown' && pp.lastStatus !== 'failed') {
+        if (flight.pending) lineIn(tdPub,'等待开启核验');
+        else if (pp.overall === 'blocked') lineIn(tdPub,s.requiresLogin?'需重新登录':/登录失效/.test(pp.reason||'') && !readProblem && whenRead ? '上次登录失败，待重试' : '发布受阻','bad');
+        else if (pp.lastStatus === 'preparation-stopped') lineIn(tdPub,'未提交，待重试');
+        else if (pp.overall === 'pending' && !okN) lineIn(tdPub,'排队中');
+      }
       if (pp.lastStatus === 'failed') lineIn(tdPub, friendly || '发布失败','bad');
     }
     td8.appendChild(btnRefresh);

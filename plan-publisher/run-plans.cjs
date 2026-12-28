@@ -7649,7 +7649,10 @@ function createRealDrivers(ctx) {
         }
       }
       return hit && seen.size === total ? { ...hit, found: true, uniqueRow: true, accountId } : fail('prior-no-row');
-    } catch (_) { return fail('prior-scan-unreadable'); } finally { trace('finish'); }
+    } catch (error) {
+      const info=await traceReadError(managerPage,'pagination',error);
+      return {...fail('prior-scan-unreadable'),paginationPending:!!error?.paginationMetrics,stop:info?.challenge || info?.rateNotice};
+    } finally { trace('finish'); }
   }
   let receiptPage, receiptPageNumber;
   async function pauseReceipt(receipt) {
@@ -7708,6 +7711,9 @@ function createRealDrivers(ctx) {
       if (first?.hasNext || (scanPrior === true && (!direct || direct.reason==='management-row-or-required-fields-timeout'))) {
         const scanned = await readPriorPages(planName, priorTrace(planName, clicked, settled.identity, onPriorScan));
         if (scanned?.reason === 'prior-no-row' && !scanPrior) return {reason:'management-row-or-required-fields-timeout'};
+        // A multi-page row may appear before its fields. Use the same single
+        // read-only reload as for an incomplete single-page result.
+        if (['prior-incomplete','prior-scan-unreadable'].includes(scanned?.reason)) return {reason:scanned.reason,stop:scanned.stop,paginationPending:scanned.paginationPending};
         if (scanned) return {scanned};
         if (first?.hasNext) return {reason:'management-row-read-failed'};
       }
@@ -7720,14 +7726,15 @@ function createRealDrivers(ctx) {
     };
     let read=await readOnce();
     if(read.scanned)return read.scanned;
-    // The SPA management list can keep serving its OLD cached rows (real evidence: 46
-    // rows with no same-name/new-id row right after a successful publish). ONE bounded,
-    // READ-ONLY reload of the SAME correct management page is allowed, followed by a
-    // full identity + tab + row re-read. It never re-publishes, re-finalizes, reopens,
-    // enables/stops or deletes, and it never accepts a row from another shop, an old
-    // plan or a fuzzy name: every gate below is the SAME exact-name/new-id contract.
-    let reloaded=false;
-    if(!read.stop && !read.result && ['management-row-or-required-fields-timeout','management-row-read-failed'].includes(read.reason) && typeof managerPage.reload==='function'){
+    // A partial row and a stale last-page count can occur consecutively.
+    // Each has one read-only recovery. A second reload is allowed only
+    // for a newly observed pagination mismatch after the first reload.
+    let reloaded=false, waitedForCount=false;
+    for (let attempt=0;attempt<2;attempt++) {
+      if (read.stop || read.result || typeof managerPage.reload!=='function' ||
+          !['management-row-or-required-fields-timeout','management-row-read-failed','prior-incomplete','prior-scan-unreadable'].includes(read.reason)) break;
+      if (attempt && (waitedForCount || !read.paginationPending)) break;
+      if (read.paginationPending) waitedForCount=true;
       // The new plan can appear before the server updates the count. Allow
       // propagation once, with no clicks or requests during the wait.
       if (read.paginationPending) await (ctx.waitForCountSync || sleep)(60000);
@@ -10184,7 +10191,7 @@ async function recoverShopDayReadback(shopLike, businessDate, opts) {
       // The normal attempts writer only creates reopenConsumed on first
       // reopen. This path verifies an existing submission, never zero usage.
       const rawAttempts = readStrictLocalAttemptsStore(ATTEMPTS_FILE, {
-        allowMissingReopen: ['management-row-read-failed', 'management-row-or-required-fields-timeout',
+        allowMissingReopen: ['prior-incomplete', 'prior-scan-unreadable', 'management-row-read-failed', 'management-row-or-required-fields-timeout',
           'management-identity-hydrate-timeout'].includes(expected.reason),
       });
       if (!rawAttempts.ok) return { ok: false, status: 'unknown', noReplay: true, reason: rawAttempts.reason };

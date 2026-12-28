@@ -1322,7 +1322,7 @@ async function executeChengfangEnable(p) {
         if (p.permit) {
           if (id.pageAccountId !== identity.pageAccountId) throw new DataGuardError('开启账户变化');
           const {view,plans} = result.dispatchTarget;
-          p.permit.dispatch(id,view,plans,stage);
+          p.permit.dispatch(id,view,plans,stage,result.dispatchTarget.retryAttempt);
           return p.permit;
         }
       });
@@ -1664,13 +1664,13 @@ async function enablePageTargets({ controller, page, shopCfg, targets, rows, res
 
   let clickError = null;
   try {
-    result.dispatchTarget = {view:'商品自选',plans:targetIds.map(String)};
+    result.dispatchTarget = {view:'商品自选',plans:targetIds.map(String),retryAttempt};
     await controller.clickBatchEnable({ page, expectedCount: targetIds.length });
   } catch (e) {
     clickError = e;
   }
   if (clickError instanceof DataGuardError) {
-    fail('zixuan', V_PARTIAL_FAILED, `批量开启未发出（零点击）：${clickError.reason || clickError.message}`);
+    fail('zixuan', V_PARTIAL_FAILED, `${retryAttempt ? '首次开启未全部生效，重试未确认' : '批量开启未确认'}：${clickError.reason || clickError.message}`);
     return false;
   }
 

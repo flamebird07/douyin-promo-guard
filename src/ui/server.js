@@ -53,15 +53,15 @@ function qrLoginJobView() {
 // A poll that began before login may still be using the old session.
 // Coalesce busy refreshes per store. Only the read-only refresh is retried.
 const pendingLoginRefresh = new Map();
-async function refreshAfterLogin(monitor, name) {
-  const token = {};
+async function refreshAfterLogin(monitor, name, signedIn) {
+  const token = { monitor, signedIn, savedAt: Date.now() };
   pendingLoginRefresh.set(name, token);
   try {
     const deadline = Date.now() + 600000;
     while (Date.now() < deadline && pendingLoginRefresh.get(name) === token) {
       const result = await monitor.refreshShopData(name);
       if (result?.blocked !== 'shop_busy') break;
-      await new Promise(resolve => setTimeout(resolve, 10000).unref());
+      await new Promise(resolve => setTimeout(resolve, 1000).unref());
     }
   } finally {
     if (pendingLoginRefresh.get(name) === token) pendingLoginRefresh.delete(name);
@@ -95,12 +95,18 @@ function startWebQrLogin(monitor, factory, replaceStartedAt) {
       }
       // 登录成功即自动拉取一次只读数据（2026-11-19）：与「立即更新」同一链路
       // （零广告动作），新店入列后约 1–2 分钟数据自动出现，无需手动点更新。
-      const names = new Set([...(job.addedShops || []), job.shopName].filter(Boolean));
-      for (const name of names) {
-        try { refreshAfterLogin(monitor, String(name)).catch(() => {}); } catch (_) { /* 忽略单个店失败 */ }
-      }
     } catch (e) {
       job.discoveryHint = `自动发现新店失败（Cookie 已保存，可稍后点"扫描已有 Cookie"重试）: ${e.message}`;
+    }
+    // Only the shop whose own QR session was saved may supersede a stale login hint.
+    const shops = monitor.config?.shops || [];
+    const matches = shops.filter(s => !s.deleted && job.shopName &&
+      (s.cookieFile || s.name || s.id) === job.shopName);
+    const signedId = matches.length === 1 ? matches[0].id : !shops.length ? job.shopName : null;
+    const names = new Set((job.addedShops || []).map(n => n === job.shopName ? signedId : n));
+    if (signedId) names.add(signedId);
+    for (const name of names) {
+      if (name) refreshAfterLogin(monitor, String(name), name === signedId).catch(() => {});
     }
   }
   (async () => {
@@ -496,9 +502,10 @@ function renderShops(rows, patrol) {
     var uncertain = s.adStale || !Number.isFinite(Date.parse(evidenceAt)) || (partial && !(Date.parse(evidenceAt) > Date.parse(last.at)));
     td2.innerHTML = adBadge(uncertain ? 'unknown' : s.adState);
     var flight = s.enableFlight || {};
+    var enabling = !s.requiresLogin && /^开启广告中/.test(s.activity || '') && !flight.error && !flight.conflict && !flight.held;
     if (flight.pending || flight.held || flight.error) {
       var guard = document.createElement('div');
-      guard.className = flight.pending || flight.error || !flight.confirmed ? 'bad' : 'muted';
+      guard.className = enabling ? 'muted' : flight.pending || flight.error || !flight.confirmed ? 'bad' : 'muted';
       guard.textContent = flight.error || (flight.pending ? '开启待核验' :
         flight.confirmed ? '已暂停 · 费比低于阈值后复核恢复' : '暂停待核验 · 禁止开启');
       td2.appendChild(guard);
@@ -519,15 +526,22 @@ function renderShops(rows, patrol) {
     }
     var kind = !evidenceAt ? '状态时间' : s.adState === 'unknown' ? '回读未确认' : s.adStateObservedAt ? '观测' : '确认';
     var state = ({on:'开启',off:'暂停',mixed:'混合'}[s.adState] || '未知');
-    if (!evidenceAt && s.previousReading && s.previousReading.observed) {
-      var prev = s.previousReading.observed;
+    var prev = s.previousReading && s.previousReading.observed;
+    // During startup a completed switch can be newer than the last manual data read.
+    if (!evidenceAt && !s.requiresLogin && !flight.held && last && Number.isFinite(Date.parse(last.at)) &&
+        (!prev || Date.parse(last.at) > Date.parse(prev.at)) &&
+        (last.allEnabledConfirmed === true && last.outcome === 'all_enabled_confirmed' ||
+         last.allPausedConfirmed === true && last.outcome === 'all_paused_confirmed')) {
+      prev = {state:last.allEnabledConfirmed ? 'on' : 'off', at:last.at};
+    }
+    if (!evidenceAt && prev) {
       if (!partial && !s.displayError && !s.readError && !flight.error && !flight.pending && !flight.conflict &&
           s.readHistory && s.readHistory.lastOutcome === 'success') {
         td2.querySelector('.badge').textContent = prev.state === 'off' ? '上次暂停' : '上次开启';
         stamp(td2, '观测 ', prev.at, true);
       } else stamp(td2, '上次观测' + (prev.state === 'off' ? '暂停' : '开启') + ' ', prev.at, true);
     } else stamp(td2, uncertain && evidenceAt && s.adState !== 'unknown' ? '上次' + kind + state + ' ' : kind + ' ', evidenceAt, s.adStale && s.adState !== 'unknown');
-    if (s.planStatesByView) Object.keys(s.planStatesByView).forEach(function(tab) {
+    if (!enabling && s.planStatesByView) Object.keys(s.planStatesByView).forEach(function(tab) {
       var counts = s.planStatesByView[tab];
       var line = document.createElement('div');
       line.className = 'muted';
@@ -637,12 +651,14 @@ function renderShops(rows, patrol) {
     }
     var scan = document.createElement('div');
     scan.className = s.requiresLogin ? 'bad' : 'muted';
-    if (s.requiresLogin) {
+    if (s.loginRefreshing) {
+      scan.textContent = '登录正常 · 正在更新';
+    } else if (s.requiresLogin) {
       scan.textContent = s.readHint || '登录已失效，请重新登录';
     } else if (failure && !recovered) {
       scan.textContent = failure.requiresLogin ? '上次确认登录失效，等待本次复核' : '暂未确认需要扫码';
     } else if (rh.lastSuccessAt) {
-      scan.textContent = '暂无扫码要求';
+      scan.textContent = s.businessDay && rh.lastOutcome === 'success' && !s.legacyReadTime ? '登录正常' : '暂无扫码要求';
     } else {
       scan.textContent = '登录状态待取数核验';
     }
@@ -661,7 +677,7 @@ function renderShops(rows, patrol) {
     td6.textContent = s.orders === 0 && s.costCents > 0 ? '有消耗，零订单' : feeRatio(s.costCents, s.orders);
     if (s.pauseEligible === true) {
       var risk = document.createElement('div');
-      var paused = !uncertain && s.adState === 'off' && !flight.pending && !flight.error && !flight.conflict;
+      var paused = !enabling && !uncertain && s.adState === 'off' && !flight.pending && !flight.error && !flight.conflict;
       risk.className = s.ratioStale || paused ? 'muted' : 'bad';
       risk.textContent = (s.ratioStale ? '上次读数超标' : paused ? '超标，已暂停' : '超标，达到暂停条件') +
         (Number.isSafeInteger(s.thresholdCents) && Number.isSafeInteger(s.orders)
@@ -906,12 +922,20 @@ function renderShops(rows, patrol) {
     [td4,td5,td6,tdBal,td2].forEach(function(cell){
       Array.from(cell.children).forEach(function(el){
         if (el.className.split(' ').some(function(c){return c==='badge'||c==='bad';}) || el === preview || el === risk && !s.ratioStale ||
-            el === historyLine && s.adState !== 'off' && !s.adStale) return;
+            el === historyLine && !enabling && s.adState !== 'off' && !s.adStale) return;
         more(el);
       });
     });
     var badge = td2.querySelector('.badge');
-    if (uncertain && (!partial || Date.parse(evidenceAt)>Date.parse(last.at)) && !flight.error && !flight.pending && !flight.conflict &&
+    if (enabling) {
+      badge.textContent = '开启中';
+      badge.className = 'badge old';
+    } else if (s.adState === 'off' && evidenceAt && !partial && !flight.pending && !flight.error && !flight.conflict &&
+        /^开启前复核/.test(s.activity || '')) {
+      badge.textContent = '上次暂停';
+      badge.className = 'badge off';
+      badge.title = '上次核验 ' + shortTime(evidenceAt);
+    } else if (uncertain && (!partial || Date.parse(evidenceAt)>Date.parse(last.at)) && !flight.error && !flight.pending && !flight.conflict &&
         evidenceAt && (s.adState === 'on' || s.adState === 'off' || s.adState === 'mixed')) {
       badge.textContent = '上次' + state;
       badge.className = 'badge ' + (s.adState === 'off' ? 'off' : 'old');
@@ -933,17 +957,24 @@ function renderShops(rows, patrol) {
     }
     if (s.balanceCents == null) { tdBal.textContent = ''; var noBal = document.createElement('span'); noBal.className='full'; noBal.textContent='余额未知'; tdBal.appendChild(noBal); lineIn(tdBal,'—'); }
     else if (s.balanceExpired) { tdBal.title = '上次余额 · ' + shortTime(s.balanceAt); lineIn(tdBal,'上次余额'); }
-    if (s.requiresLogin || actBusy) lineIn(td1,tdAct.textContent.split('（')[0],s.requiresLogin?'bad':'ok');
+    if (s.loginRefreshing) lineIn(td1,'登录正常','ok');
+    else if (s.requiresLogin || actBusy && !enabling) lineIn(td1,tdAct.textContent.split('（')[0],s.requiresLogin?'bad':'ok');
+    else if (recovered && failure.requiresLogin && !s.displayError && !s.readError && !s.legacyReadTime &&
+        Math.floor((Date.parse(failure.at) + 28800000) / 86400000) === Math.floor((Date.now() + 28800000) / 86400000))
+      lineIn(td1,'登录正常','ok');
     if (s.review) lineIn(td1,s.review,'bad');
-    if (!uncertain && s.adState === 'mixed' && s.planStatesByView) {
+    if (!enabling && !uncertain && s.adState === 'mixed' && s.planStatesByView) {
       var totals = Object.values(s.planStatesByView).reduce(function(a,c) {return [a[0]+c.on,a[1]+c.off,a[2]+c.unknown];},[0,0,0]);
       lineIn(td2,totals[0]+' 开 / '+totals[1]+' 关'+(totals[2]?' / '+totals[2]+' 待核验':''));
     }
     if (!s.costPreview && (s.over || s.orders===0) && s.costCents>0 && s.spendProtected && s.spendFloorCents > 0) lineIn(td4,'未达暂停门槛');
     var stampAt = s.ratioAsOf || old && old.costFetchedAt || rh.lastSuccessAt;
     var whenRead = stampAt ? shortTime(stampAt).slice(6,11) : '';
-    var readProblem = rh.lastOutcome === 'failure' || s.displayError || s.readError;
-    lineIn(td3, readProblem ? '读取失败' : s.refreshing || s.costPreview ? '更新中' :
+    var oldLoginError = s.loginRefreshing && failure && failure.requiresLogin;
+    var readProblem = s.displayError || s.readError || (rh.lastOutcome === 'failure' && !oldLoginError);
+    lineIn(td3, readProblem ? '读取失败' : s.loginRefreshing ?
+      (s.loginPairReady ? whenRead + ' · 核对开关' : s.costPreview ? '等订单' : '更新中') :
+      s.refreshing || s.costPreview ? '更新中' :
       (old || s.ratioStale || s.costExpired || s.ordersExpired ? '上次 ' : '') + (whenRead || '待采集'),
       readProblem ? 'bad' : 'muted');
     if (readProblem) { td3.prepend(td3.lastChild); if (whenRead) lineIn(td3,'上次 ' + whenRead); }
@@ -951,7 +982,7 @@ function renderShops(rows, patrol) {
     if (pp && pp.enabled && !pp.publishPaused && !pp.readError && pp.configured !== false) {
       lineIn(tdPub,okN + '/' + tgt + ' 份',okN>=tgt?'ok':'count');
       if (pp.lastStatus === 'unknown') lineIn(tdPub,'发布结果待核验','bad');
-      if (pp.restToday) lineIn(tdPub,'今日停发');
+      if (pp.restToday) lineIn(tdPub,'今日停发 · 昨日末页（第 ' + pp.restToday.page + ' 页）');
       else if (pp.lastStatus === 'in-progress' || pp.lastStatus === 'in_progress') lineIn(tdPub,'发布中','ok');
       else if (pp.lastStatus === 'failed-permanent') lineIn(tdPub,'已封存','bad');
       else if (pp.lastStatus === 'unsubmitted' || pp.overall === 'unsubmitted' && okN < tgt) lineIn(tdPub,'待重试');
@@ -1042,7 +1073,7 @@ async function refresh() {
       var shop = shops.get(row.id);
       var runs = shop && shop.batchToday && shop.batchToday.lastRuns;
       row.latestRun = runs && runs[runs.length-1];
-      row.readError = shop && shop.lastError;
+      row.readError = row.loginRefreshing && shop && shop.lastReadError && shop.lastReadError.requiresLogin ? null : shop && shop.lastError;
     });
     var renderKey = JSON.stringify([s.shopRows, label, s.monitor.cycleRunning]);
     if (renderKey !== lastRendered) {
@@ -1157,7 +1188,7 @@ async function openQr(replace) {
       renderQr(j);
       if (j.phase === 'success' && !successShown) { successShown = true; refresh(); }
       if (j.active || j.copyPending) {
-        qrTimer = setTimeout(function(){poll(false);}, !j.qrDataUrl && j.active ? 300 : 900);
+        qrTimer = setTimeout(function(){poll(false);}, j.active ? 300 : 900);
       }
     } catch (e) {
       if (epoch !== qrEpoch) return;
@@ -1340,6 +1371,20 @@ function createUiServer(monitor, port, opts) {
     }
     if (url === '/api/status' && req.method === 'GET') {
       const st = monitor.getStatus();
+      // Project the saved session only while its read is queued/in progress. The
+      // monitor retains its history and every subsequent authentication verdict.
+      for (const row of st.shopRows || []) {
+        const job = pendingLoginRefresh.get(row.id);
+        if (job?.monitor !== monitor || !job.signedIn) continue;
+        row.loginRefreshing = true;
+        row.loginPairReady = Date.parse(row.costFetchedAt) >= job.savedAt &&
+          Date.parse(row.ordersFetchedAt) >= job.savedAt;
+        if (row.requiresLogin) {
+          row.requiresLogin = false;
+          row.readHint = null;
+          if (/登录/.test(row.activity)) row.activity = '读取数据中（只读）';
+        }
+      }
       previous.attach(st.shopRows || []);
       // 计划发布状态（2026-11-21）：账本真实投影按店合并进 shopRows（planPublish 字段）
       try {

@@ -68,3 +68,24 @@ test('费用先到时单独显示，等待订单时不改变原有规则输入�
   assert.equal(row.costCents,3456);
   assert.equal(row.orders,12);
 });
+
+test('余额同店校验后先展示，超时和错店均不得覆盖，不写决策数据',async()=>{
+  const cfg=makeCfgResult(),shop=cfg.config.shops[0];
+  const mon=new Monitor(cfg,{reader:{},controller:{}},{dataDir:makeTempDir(),nowFn:()=>now});
+  let id=shop.id,amount='12.34',during;
+  mon._chengfangOpener=async()=>({
+    page:{evaluate:async()=>({balanceText:amount})},close:async()=>{},
+    controller:{
+      verifyIdentity:async()=>({ok:true,pageShopId:id,pageShopName:shop.name}),
+      refreshView:async()=>{during=mon.getStatus().shopRows[0].balanceCents;throw Error('stop');}
+    }
+  });
+  await mon._readChengfangAdState(shop);
+  assert.equal(during,1234);
+  amount='99.99';
+  await mon._readChengfangAdState(shop,{cancelToken:{cancelled:true}});
+  id='wrong';
+  await mon._readChengfangAdState(shop);
+  assert.equal(mon.getStatus().shopRows[0].balanceCents,1234);
+  assert.equal(mon._runtime(shop.id).lastData?.balanceCents,undefined);
+});

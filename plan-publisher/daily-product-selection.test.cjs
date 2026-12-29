@@ -70,3 +70,23 @@ test('真实准备流程只记明确重复证据，不把审核失败或仅浏�
   wf.persistDayState(file,{...wf.loadDayState(file,date),active:{status:'preparation-stopped'}});
   assert.equal(wf.selectionIdsForDay(previous,wf.loadDayState(file,next),next).size,0);
 });
+
+test('计划中移除部分商品，当日不重选，跨日从首页根据平台当前可选状态筛选',t=>{
+  const file=temp(t);
+  const history=wf.appendPublished(previous,{planId:'a',date,productIds:ids.slice(0,2)});
+  const state=wf.newDayState(date);
+  state.cursor.page=50;
+  state.cursor.seenProductIds=ids;
+  state.attempted=ids;
+  state.autoPullExcluded=[ids[0]];
+  state.catalogFallbackToAll=true;
+  wf.persistDayState(file,state);
+  const rows=[{productId:ids[0],selectable:true},{productId:ids[1],selectable:false}];
+  const pick=day=>{
+    const saved=wf.loadDayState(file,day);
+    return wf.selectFromPage({publishedSet:wf.selectionIdsForDay(history,saved,day),attemptedSet:saved.attempted},rows).selectedIds;
+  };
+  assert.deepEqual(pick(date),[]);
+  assert.equal(wf.loadDayState(file,next).cursor.page,1);
+  assert.deepEqual(pick(next),[ids[0]]);
+});

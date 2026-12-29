@@ -72,3 +72,37 @@ test('弹窗内连续登录两家，下一家取码期间不再展示上一家�
   }
   assert.equal(sessions.length,2);
 });
+
+test('扫码落盘立即更新对应店，旧请求忙时不回退，复核若真失效重新提示',async t=>{
+  const done=Promise.withResolvers(), copy=Promise.withResolvers();
+  let calls=0, save;
+  const shops=[{id:'a',cookieFile:'扫码店'},{id:'b',cookieFile:'另一店'}];
+  const {server}=createUiServer({
+    config:{shops},requestShopDiscovery:()=>({added:[]}),
+    getStatus:()=>({shops:[],monitor:{},shopRows:shops.map(({id})=>({
+      id,requiresLogin:true,readHint:'需登录',activity:'等待重新扫码登录'
+    }))}),
+    async refreshShopData(id){
+      assert.equal(id,'a');
+      if(++calls===1)return {blocked:'shop_busy'};
+      return done.promise;
+    }
+  },0,{qrSessionFactory:()=>({start(cb){save=cb;return copy.promise;},async close(){}})});
+  server.listen(0,'127.0.0.1');
+  await new Promise(r=>server.once('listening',r));
+  t.after(()=>{done.resolve({});copy.resolve({});server.close();});
+  const url='http://127.0.0.1:'+server.address().port;
+  const rows=async()=> (await (await fetch(url+'/api/status')).json()).shopRows;
+  await fetch(url+'/api/shop/qr-login',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  save({shopName:'扫码店'});
+  const [a,b]=await rows();
+  assert.equal(a.loginRefreshing,true);
+  assert.equal(a.requiresLogin,false);
+  assert.equal(a.readHint,null);
+  assert.equal(b.requiresLogin,true);
+  await new Promise(r=>setTimeout(r,1150));
+  assert.equal(calls,2);
+  assert.equal((await rows())[0].requiresLogin,false);
+  done.resolve({ok:false});
+  assert.equal((await rows())[0].requiresLogin,true);
+});

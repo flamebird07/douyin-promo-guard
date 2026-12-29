@@ -3547,6 +3547,10 @@ class Monitor {
         const pageBalance = await page.evaluate(readQianchuanBalanceInPage);
         balance = balanceCentsFromPageResult(pageBalance);
         balance.balanceAt = new Date(this.nowFn()).toISOString();
+        // Identity is verified. Publish only the display value while plan pages load.
+        if (identityOk && !_meta?.cancelToken?.cancelled && Number.isSafeInteger(balance.balanceCents)) {
+          this._runtime(shopCfg.id).displayBalance = { balanceAt: balance.balanceAt, balanceCents: balance.balanceCents };
+        }
       } catch (e) {
         balance = { balanceCents: null, balanceText: null, reason: String((e && e.message) || e).slice(0, 120), balanceAt: new Date(this.nowFn()).toISOString() };
       }
@@ -4781,6 +4785,7 @@ class Monitor {
       phase: this.realMode ? 'execute' : 'dry',
       firstCheckTime,
       prevNote,
+      reason: null, blocked: null, currentAdState, decision: dailyDecision.decision,
       // 本轮首读已成功（失败会在上方零点击提前返回）：清除上一轮遗留的读取错误详情。
       readError: null,
     });
@@ -4793,6 +4798,7 @@ class Monitor {
     // 会丢掉详细原因。这里在同一轮把脱敏详情落到 API 页面（_applyReadFailure）并留存副本，
     // 供后续 unknown/failed 相位记录使用；复核成功则清除旧错误。
     let enableReadError = null;
+    this._setShopActivity(shopCfg.id, '开启前复核计划状态');
     const settled = await this._switchOrchestrator.runSwitchAction({
       shopId: shopCfg.id,
       action: 'enable',
@@ -4918,6 +4924,7 @@ class Monitor {
     const okStatus = settled.serial === 'confirmed' ? 'success' : 'unknown';
     this._setEnablePhase(shopCfg.id, today, okStatus, {
       phase: 'execute', outcome: settled.outcome, serial: settled.serial,
+      currentAdState: settled.serial === 'confirmed' ? 'on' : 'unknown',
       allEnabledConfirmed: settled.serial === 'confirmed', actionId: settled.actionId,
       reason: settled.reason || null,
       // 缺口 B：动作前复核读失败的详细原因随 unknown 记录保留（confirmed 成功不携带旧错误）。

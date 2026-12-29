@@ -395,3 +395,22 @@ test('serialized publishApply stays self-contained: its source references no out
   assert.ok(!/\beval\b|new Function|samePositiveDecimalValue|canonicalizePositiveDecimal/.test(src), 'closure must be self-contained');
   assert.ok(/canonPosDec/.test(src), 'in-page comparator is inline in the serialized function');
 });
+
+test('跨批次末页商品数不同，按成功回执与当日商品账本分别核对，两份不得重叠',()=>{
+  const obs=makeCreationPage({roi:'15.00',budget:'300'}).run(c.pageObserve);
+  const cmd=pubCmd(obs,{planNumber:2});
+  const date=cmd.authorization.businessDate;
+  const first={planNumber:1,planId:'1880000000001234',account_id:cmd.authorization.accountId,
+    manifestHash:'b'.repeat(64),businessDate:date,status:'success',product_ids:['3888000012345678','3888000012345679']};
+  const proof={date,limit:30,plans:[{...first}],published:[{date,planId:first.planId,productIds:first.product_ids}]};
+  const run=(f=first,p=proof)=>c.validatePublishAuthorization(cmd,obs,cmd.authorization.accountId,'run-x',f,{firstReceiptProof:p});
+  assert.equal(run().planNumber,2);
+  for(const bad of [{date:'2026-10-08'},{limit:29},{plans:[]},{published:[]},
+    {plans:[{...first,manifestHash:'c'.repeat(64)}]},{published:[{...proof.published[0],productIds:first.product_ids.slice(1)}]}])
+    assert.throws(()=>run(first,{...proof,...bad}));
+  assert.throws(()=>run({...first,account_id:'wrong'}));
+  const overlap=[first.product_ids[0],cmd.authorization.productIds[0]];
+  assert.throws(()=>run({...first,product_ids:overlap},{...proof,published:[{...proof.published[0],productIds:overlap}]}));
+  assert.throws(()=>run({...first,product_ids:[first.product_ids[0],first.product_ids[0]]}));
+  assert.throws(()=>run(first,null));
+});

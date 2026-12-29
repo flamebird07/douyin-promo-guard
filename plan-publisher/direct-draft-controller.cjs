@@ -1187,6 +1187,23 @@ function samePositiveDecimalValue(actual, expected) {
   const b = canonicalizePositiveDecimal(expected);
   return a !== null && b !== null && a === b;
 }
+// A terminal-page batch may be shorter than the preceding or following batch.
+// Accept a different size only against the same day's durable first receipt and product ledger.
+function matchesFirstReceipt(first, auth, proof) {
+  if (!proof || !Number.isInteger(proof.limit) || first.businessDate !== auth.businessDate ||
+      proof.date !== auth.businessDate || !first.product_ids.length || first.product_ids.length > proof.limit ||
+      auth.productIds.length > proof.limit || !/^[a-f0-9]{64}$/.test(first.manifestHash || '')) return false;
+  const receipts = proof.plans.filter(p => p.planNumber === 1);
+  const published = proof.published.filter(p => p.date === auth.businessDate && p.planId === first.planId);
+  if (receipts.length !== 1 || receipts[0].status !== 'success' || receipts[0].planId !== first.planId ||
+      receipts[0].manifestHash !== first.manifestHash || published.length !== 1) return false;
+  const ids = new Set(first.product_ids.map(String));
+  const saved = published[0].productIds;
+  return ids.size === first.product_ids.length && [...ids].every(id => /^\d{15,20}$/.test(id)) &&
+    Array.isArray(saved) && saved.length === ids.size && new Set(saved.map(String)).size === ids.size &&
+    saved.every(id => ids.has(String(id))) && auth.productIds.every(id => !ids.has(String(id)));
+}
+
 function validatePublishAuthorization(cmd, obs, configuredAccountId, expectedRunId, approvedFirstPlan, contract) {
   const c = contract || {};
   // The approved account contract. An explicit contract with boundAccounts wins.
@@ -1249,7 +1266,9 @@ function validatePublishAuthorization(cmd, obs, configuredAccountId, expectedRun
   } else {
     if (!approvedFirstPlan || approvedFirstPlan.planNumber !== 1 || approvedFirstPlan.status !== 'success'
       || !/^\d{12,20}$/.test(String(approvedFirstPlan.planId || ''))
-      || !Array.isArray(approvedFirstPlan.product_ids) || approvedFirstPlan.product_ids.length !== expProducts) {
+      || !Array.isArray(approvedFirstPlan.product_ids)
+      || (approvedFirstPlan.product_ids.length !== expProducts &&
+          !matchesFirstReceipt(approvedFirstPlan, a, c.firstReceiptProof))) {
       throw new Error('Actual successful first-plan record unavailable for plan 2/3');
     }
     if (String(approvedFirstPlan.account_id) !== String(a.accountId)) throw new Error('First plan account mismatch');

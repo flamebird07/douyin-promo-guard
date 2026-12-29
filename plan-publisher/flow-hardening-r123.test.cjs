@@ -1473,9 +1473,10 @@ test('a disabled batch button preserves proven bindings and replaces only fully 
 test('发布后回读：普通计划也逐页核对，第二页精确命中，跨页同名拒绝', async () => {
   const accountId = wf.BUSINESS.accountId;
   const ids = Array.from({length:101}, (_,i)=>String(1880000000000000+i));
-  let incomplete=0, reloads=0, stale=false, waits=0;
+  let lazy=0, incomplete=0, reloads=0, stale=false, waits=0;
   let n, duplicate = false, mounted = false;
   const managerPage = {
+    waitForTimeout: async ms=>assert.equal(ms,500),
     reload: async () => { reloads++; n=1; mounted=false; },
     goto: async () => { n = 1; mounted = false; },
     evaluate: async (fn, arg) => {
@@ -1487,6 +1488,7 @@ test('发布后回读：普通计划也逐页核对，第二页精确命中，�
       if (fn === rp.readManagementRowsInPage) {
         assert.equal(arg.scan,true);
         const rows = n===2 || duplicate ? [completeRow({planId:keys[0]})] : [];
+        if(rows.length && lazy>0){rows[0].accountCount=null;rows[0].productCount=null;lazy--;}
         if(rows.length && incomplete>0){rows[0].roi=null;incomplete--;}
         return {accountId, ids:keys, rows, rowCount:rows.length};
       }
@@ -1508,6 +1510,10 @@ test('发布后回读：普通计划也逐页核对，第二页精确命中，�
   const hit = await d.readManagementRow({planName:PLAN_NAME,accountId});
   assert.equal(hit.planId,ids[100],JSON.stringify(hit));
   assert.equal(hit.uniqueRow,true);
+  lazy=4;
+  assert.equal((await d.readManagementRow({planName:PLAN_NAME,accountId})).planId,ids[100]);
+  assert.equal(reloads,0);
+  assert.equal(lazy,0);
   incomplete=1;
   assert.equal((await d.readManagementRow({planName:PLAN_NAME,accountId})).planId,ids[100]);
   assert.equal(reloads,1);

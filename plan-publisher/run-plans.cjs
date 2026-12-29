@@ -7625,7 +7625,22 @@ function createRealDrivers(ctx) {
           if (!/^\d{12,20}$/.test(id) || seen.has(id)) return fail('prior-id-drift');
           seen.add(id);
         }
-        const snap = await managerPage.evaluate(readManagementRowsInPage, { scan: true, name: planName });
+        let snap = await managerPage.evaluate(readManagementRowsInPage, { scan: true, name: planName });
+        // Counts populate asynchronously after row names. Stay on the same page and
+        // verify the exact row before moving on. A reload can restart that fetch.
+        const initialRow = snap.rows?.[0];
+        if (snap.accountId === accountId && snap.rowCount === 1 && initialRow?.planName === planName &&
+            ids.includes(initialRow.planId) && (initialRow.productCount === null || initialRow.accountCount === null)) {
+          for (let poll = 0; poll < 16; poll++) {
+            await managerPage.waitForTimeout(500);
+            const fresh = await managerPage.evaluate(readManagementRowsInPage, { scan: true, name: planName });
+            if (fresh.accountId !== accountId || fresh.rowCount !== 1 || fresh.rows?.length !== 1 ||
+                fresh.rows[0].planId !== initialRow.planId || fresh.rows[0].planName !== planName ||
+                JSON.stringify(fresh.ids) !== JSON.stringify(ids)) return fail('prior-pagination');
+            snap = fresh;
+            if (managementRowComplete(accountId)(snap)) break;
+          }
+        }
         trace('snapshot', snap);
         const afterRows = await managerPage.evaluate(rows);
         const afterPagination = await managerPage.evaluate(pagination);
@@ -9684,6 +9699,8 @@ async function runScheduledPlan(businessInput, opts) {
         publishDeps: {
           attemptsFile: ATTEMPTS_FILE, evaluate: drivers.evaluate, onEvent: () => {},
           contract: {
+            firstReceiptProof: { date: businessDate, limit: business.productsPerPlan,
+              plans: dayStateInitial.plans, published: history.plans },
             boundAccounts: frozen.boundAccounts,
             productsPerPlan: Number.isInteger(frozen.productsPerPlan) ? frozen.productsPerPlan : (frozen.productIds || []).length || business.productsPerPlan,
             roi: business.roi, dailyBudget: business.dailyBudget, maxPlansPerDay: business.maxPlansPerDay, isLegacy: legacyDefault,

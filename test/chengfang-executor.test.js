@@ -1647,3 +1647,25 @@ test('2026-09-21 回归③：全部已暂停（两区域）→ 只读核验零�
   assert.strictEqual(pauseClicks(state).length, 0, '批量暂停零点击');
   assert.match(result.views.zixuan.note, /只读核验/, '商品自选全部已暂停时明确只读核验文案');
 });
+
+test('开启后自选整页暂时消失，仅复读不重发，终审缺失再全量核验',async()=>{
+  let stage=0,blank=false;
+  const {result,state}=await runEnable({
+    fixture:{plans:{'全店托管':[],'商品自选':ZIXUAN_CLOSED(3)}},
+    controllerOverride:c=>{
+      const read=c.readView.bind(c);
+      c.refreshView=async args=>{
+        await c.switchView(args);
+        await c.preparePlanList(args);
+        if(args.tab==='商品自选'){stage++;blank=stage===1||stage===3;}
+        return {refreshed:true,planListReady:true};
+      };
+      c.readView=async args=>args.tab==='商品自选'&&blank?
+        {rows:{rows:[]},pagination:{total:0,activePage:1,hasNext:false}}:read(args);
+      return c;
+    }
+  });
+  assert.equal(result.allEnabledConfirmed,true,result.confirmReason);
+  assert.equal(stage,4);
+  assert.equal(enableClicks(state).length,1);
+});

@@ -85,6 +85,12 @@ test('窄屏不溢出，旧开启不能覆盖未确认暂停，忙碌不冒充�
   await page.getByText('1 开 / 62 关',{exact:true}).waitFor({timeout:3000});
   const compact=await page.locator('#shopBody').innerText();
   assert.match(compact,/等待开启核验/);
+  state.snapshotSequence++;
+  Object.assign(row,{adState:'off',enableFlight:{pending:true,confirmed:true,held:true,conflict:true},
+    planPublish:{enabled:true,target:5,success:0,overall:'unsubmitted',lastStatus:'preparation-stopped'}});
+  await page.reload();
+  await page.getByText('核对暂停前的开启指令',{exact:true}).waitFor({timeout:3000});
+  assert.match(await page.locator('#shopBody').innerText(),/等待开启核验/);
   assert.doesNotMatch(compact,/开启未确认|登录失效|在途未决/);
   state.snapshotSequence++;
   row.readHistory.lastOutcome='failure';

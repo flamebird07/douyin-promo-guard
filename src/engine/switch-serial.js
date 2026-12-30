@@ -451,7 +451,8 @@ function createSwitchSerialGate(opts = {}) {
       return { ok: false, reason: `本结案入口仅处理 enable（当前=${String(old.action)}）：保持 unknown 阻塞`, slot: snapshot(old) };
     }
     const ev = (p && p.evidence) || {};
-    if (ev.listComplete !== true || ev.identityOk !== true || ev.allRowsOff !== true) {
+    const mixed = !!actionId && ev.verifiedMixedAction === actionId && ev.freshState === 'mixed' && ev.allRowsOff === false;
+    if (ev.listComplete !== true || ev.identityOk !== true || (!mixed && ev.allRowsOff !== true)) {
       return {
         ok: false,
         reason: `目标未达成结案证据不足（listComplete=${ev.listComplete === true}/identityOk=${ev.identityOk === true}/allRowsOff=${ev.allRowsOff === true}）：保持 unknown 阻塞`,
@@ -462,7 +463,7 @@ function createSwitchSerialGate(opts = {}) {
     if (!Number.isSafeInteger(rowCount) || rowCount <= 0) {
       return { ok: false, reason: `目标未达成结案须本轮完整清单含实际行（rowCount=${String(ev.rowCount)}）：保持 unknown 阻塞`, slot: snapshot(old) };
     }
-    if (ev.freshState !== 'off') {
+    if (!mixed && ev.freshState !== 'off') {
       return { ok: false, reason: `目标未达成结案仅适用于本轮归一态 off（当前=${String(ev.freshState)}）：保持 unknown 阻塞`, slot: snapshot(old) };
     }
     const note = String((p && p.note) || '').slice(0, 300) || null;

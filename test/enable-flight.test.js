@@ -109,3 +109,37 @@ test('仅原执行器核实未生效的商品可登记第二次，同次重复�
  const q=permit();send(q);f.pause('a');
  assert.throws(()=>q.dispatch({ok:true,pageAccountId:'1'},'商品自选',['1'],'click',1));
 });
+test('执行结束后两次完整同账户跨页清单一致，才按对应动作结案，混合不记成功',t=>{
+  const {f,next}=fixture(t);let time=next(); f.now=()=>time;
+  const p=f.permit('a','1',shanghaiDate(time),()=>true,{actionId:'A'});
+  const rows=Array.from({length:108},(_,i)=>({view:'商品自选',id:String(i+1),switchChecked:false}));
+  send(p,'click',rows.slice(0,100).map(x=>x.id));
+  rows.push({view:'全店托管',id:'1',switchChecked:true});
+  const sample={id:f.status('a').flightId,generation:0,account:'1',rows,totals:{全店托管:1,商品自选:108}};
+  const read=(over={})=>f.observe('a',{...sample,start:time,end:time,...over});
+  assert.equal(read(),false);time+=130000;assert.equal(read(),false);
+  p.finish({});assert.equal(read(),false);time+=119999;assert.equal(read(),false);time++;
+  assert.equal(read({account:'2'}),false);assert.equal(read({rows:rows.slice(1)}),false);
+  assert.equal(read({rows:[rows[1],...rows.slice(1)]}),false);
+  assert.equal(read({rows:[{...rows[0],id:'other'},...rows.slice(1)]}),false);
+  assert.equal(read({rows:[{...rows[0],switchChecked:null},...rows.slice(1)]}),false);
+  assert.equal(read(),'observed_mixed');assert.equal(f.status('a').pending,false);
+  assert.equal(f.verifiedMixed('a','A',rows,'1'),true);assert.equal(f.verifiedMixed('a','B',rows,'1'),false);
+  assert.equal(f.verifiedMixed('a','A',rows.concat({view:'商品自选',id:'109',switchChecked:true}),'1'),true);
+  assert.equal(f.verifiedMixed('a','A',rows.slice(1),'1'),false);
+  assert.equal(f.verifiedMixed('a','A',rows.concat(rows[0]),'1'),false);
+  rows[0].switchChecked=true;
+  assert.equal(f.verifiedMixed('a','A',rows,'1'),false);
+});
+test('新暂停使旧证据失效，二次全关核验仍保留暂停',t=>{
+  const {f,next}=fixture(t);let time=next();f.now=()=>time;
+  const p=f.permit('a','1',shanghaiDate(time),()=>true);send(p);p.finish({});
+  const id=f.status('a').flightId;
+  const read=(generation,on=false)=>f.observe('a',{id,generation,start:time,end:time,account:'1',
+    totals:{全店托管:0,商品自选:1},rows:[{view:'商品自选',id:'1',switchChecked:on}]});
+  assert.equal(read(0),false);time+=121000;const g=f.pause('a');
+  assert.equal(read(0),false);assert.equal(read(g),false);f.confirmPause('a',g);
+  assert.equal(read(g,true),false);assert.equal(read(g),false);time+=121000;
+  assert.equal(read(g),'observed_off');assert.equal(f.status('a').held,true);
+  assert.throws(()=>f.permit('a','1',shanghaiDate(time),()=>true));
+});

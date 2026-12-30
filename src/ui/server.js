@@ -506,7 +506,7 @@ function renderShops(rows, patrol) {
     if (flight.pending || flight.held || flight.error) {
       var guard = document.createElement('div');
       guard.className = enabling ? 'muted' : flight.pending || flight.error || !flight.confirmed ? 'bad' : 'muted';
-      guard.textContent = flight.error || (flight.pending ? '开启待核验' :
+      guard.textContent = flight.error || (flight.pending ? (flight.conflict && flight.confirmed ? '核对暂停前的开启指令' : '开启待核验') :
         flight.confirmed ? '已暂停 · 费比低于阈值后复核恢复' : '暂停待核验 · 禁止开启');
       td2.appendChild(guard);
     }
@@ -985,7 +985,7 @@ function renderShops(rows, patrol) {
       if (pp.restToday) lineIn(tdPub,'今日停发 · 昨日末页（第 ' + pp.restToday.page + ' 页）');
       else if (pp.lastStatus === 'in-progress' || pp.lastStatus === 'in_progress') lineIn(tdPub,'发布中','ok');
       else if (pp.lastStatus === 'failed-permanent') lineIn(tdPub,'已封存','bad');
-      else if (pp.lastStatus === 'unsubmitted' || pp.overall === 'unsubmitted' && okN < tgt) lineIn(tdPub,'待重试');
+      else if (pp.lastStatus === 'unsubmitted' || pp.overall === 'unsubmitted' && okN < tgt) lineIn(tdPub,flight.pending ? '等待开启核验' : '待重试');
       else if (okN<tgt && pp.lastStatus !== 'unknown' && pp.lastStatus !== 'failed') {
         if (flight.pending) lineIn(tdPub,'等待开启核验');
         else if (pp.overall === 'blocked') lineIn(tdPub,s.requiresLogin?'需重新登录':/登录失效/.test(pp.reason||'') && !readProblem && whenRead ? '上次登录失败，待重试' : '发布受阻','bad');

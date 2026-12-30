@@ -393,3 +393,28 @@ test('已核验全量暂停时原开启以未达成结案，保存失败、身�
   assert.equal(fake.calls.click,0);
   m.stop();
 });
+
+test('同一动作两次清单核验后，混合态按未达成结案，错账户不释放',async t=>{
+  const dataDir=makeTempDir('two-reads-');
+  const shop='shop-a',id='same-action';
+  seedSlot(dataDir,shop,'enable',id);
+  const mon=buildMonitor({dataDir,openerFn:async()=>{throw Error('unexpected open')}});
+  t.after(()=>mon.stop());
+  const f=mon._flight=new (require("../src/engine/enable-flight").EnableFlight)(dataDir);f.init();
+  let now=Date.parse('2026-12-30T04:00:00Z');
+  f.now=()=>now;
+  const p=f.permit(shop,'123','2026-12-30',()=>true,{actionId:id});
+  p.dispatch({ok:true,pageAccountId:'123'},TAB_SUB,['2'],'click');
+  p.finish({});
+  const rows=[{view:TAB_MAIN,id:'1',switchChecked:true},{view:TAB_SUB,id:'2',switchChecked:false}];
+  const inventory={rows,totals:{[TAB_MAIN]:1,[TAB_SUB]:1}};
+  const resolve=account=>mon._tryResolveUnknownSlotWithFreshRead({id:shop},{state:'mixed',rows,inventory,identity:{ok:true,pageAccountId:account}});
+  const observe=()=>f.observe(shop,{...inventory,id:f.status(shop).flightId,generation:0,account:'123',start:now,end:now});
+  assert.equal(observe(),false);
+  assert.equal((await resolve('123')).resolved,false);
+  now+=121000;
+  assert.equal(observe(),'observed_mixed');
+  assert.equal((await resolve('456')).resolved,false);
+  assert.equal((await resolve('123')).resolvedAs,'enable_target_not_achieved');
+  assert.equal(mon._switchOrchestrator.hasUnknownBlock(shop),false);
+});

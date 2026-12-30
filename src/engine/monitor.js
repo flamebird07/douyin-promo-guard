@@ -2672,7 +2672,8 @@ class Monitor {
         ['identity','inventory','read_failed'].includes(err.blocked)) return true;
     if (err.blocked === 'identity') return false;
     if (err.blocked === 'inventory' && ['千川首页未找到唯一可见的乘方导航，未进入计划清单',
-        '乘方导航已变化，未进入计划清单'].includes(err.reason)) return true;
+        '乘方导航已变化，未进入计划清单',
+        '千川视图内容未就绪或结构未识别：未取得账户数据'].includes(err.reason)) return true;
     const reason = String(err.reason || '');
     // 契约硬化（2026-10-22 独立验收）：Cookie 本地故障（解析/结构坏、缺文件/不可读/同步锁）不是
     // 链路抖动，重读同一份坏副本不可能恢复；即使 reason 里混入 net::ERR_* 之类网络词也绝不进链。
@@ -2693,6 +2694,9 @@ class Monitor {
     // 但全新 session 的只读全量重读安全，纳入既有有界链，避免本店挂到下一个 30 分钟周期。
     // 严格相等而非"包含"：组合展示文本里的历史短语不得再次点亮白名单。
     if (reason === SUBSELECT_FIRST_PAGE_HASNEXT_NULL_REASON) return true;
+    // Start a fresh read from page one only after the failed session closed.
+    if (err.blocked === 'inventory' &&
+        /^计划分页核验失败：第 (?:当前|[1-9]\d*) 页，每页 100 条、总数、行数或计划 ID 未稳定，停止本次操作$/.test(reason)) return true;
     // 2026-11-27：全店托管首屏 hasNext=null、只读范围无法确认（子标签未就绪）：整串严格匹配，
     // 组合文本中的历史短语不会再次点亮；重读是全新 session 的零点击只读，安全。
     if (CHENGFANG_FIRST_PAGE_HASNEXT_NULL_RE.test(reason)) return true;
@@ -2700,7 +2704,8 @@ class Monitor {
     // A fresh read may retry once after strict closure. Never dismiss an
     // unrecognized overlay or accept the obstructed inventory.
     if (err.blocked === 'inventory' &&
-        reason === '浮窗阻断（乘方管理页-子标签等待）：unknown-overlay:1，停止自动操作') return true;
+        (reason === '浮窗阻断（乘方管理页-子标签等待）：unknown-overlay:1，停止自动操作' ||
+         reason === '浮窗阻断（乘方管理页-子标签等待）：unknown-overlay:3，停止自动操作')) return true;
     return /末页已读行数\s*\d+\s*与\s*total\s*\d+\s*不一致|分页 total 不一致|导航"乘方"未到达管理页|乘方页未找到.*子标签|刷新后未能恢复商品计划视图|回读前刷新乘方管理页失败|乘方「[^」]+」刷新失败/.test(reason);
   }
 
@@ -2963,7 +2968,12 @@ class Monitor {
       // 仅在无 error、清单完整、identity.ok===true、所有行严格 false、本轮归一态 off 时成立；
       // 其余（部分清单/identity false/mixed/unknown/超时）一律保持阻断、零点击。
       // 只陈述"当前全量状态证明目标未达成"，绝不谎称旧动作未点击、绝不声明历史点击因果。
-      if (slot.action === 'enable' && expectState === 'on' && !r.error && identityOk && allOff && r.state === 'off') {
+      // Mixed alone never resolves a slot. Require two matching full reads
+      // bound to this exact completed dispatch, plus the current inventory.
+      const verifiedMixed = slot.action === 'enable' && !r.error && identityOk && rowsArray &&
+        r.state === 'mixed' && r.inventory?.rows?.length === r.rows.length &&
+        this._flight?.verifiedMixed?.(shopCfg.id,slot.actionId,r.inventory.rows,r.identity.pageAccountId) === true;
+      if (slot.action === 'enable' && expectState === 'on' && !r.error && identityOk && ((allOff && r.state === 'off') || verifiedMixed)) {
         // 能力缺失 fail-closed：orchestrator 未提供 enable 专用「目标未达成结案」入口时，
         // 不得抛异常、不得放宽释放、不得点 enable；明确返回 reason 保持阻断（2026-11-05）。
         if (typeof orch.settleUnknownEnableTargetNotAchieved !== 'function') {
@@ -2971,8 +2981,8 @@ class Monitor {
           this._audit({ kind: 'ad-switch', step: 'resolve-unknown-attempt', shopId: shopCfg.id, actionId: slot.actionId, ok: false, reason: why });
           return { resolved: false, reason: why, actionId: slot.actionId };
         }
-        const evidence = { listComplete: true, identityOk: true, allRowsOff: true, rowCount: r.rows.length, freshState: 'off' };
-        const evidenceSummary = `${r.rows.length} 行全量 switchChecked=false（当前全量 off），identity.ok=true，读取时间 ${new Date(this.nowFn()).toISOString()}`;
+        const evidence = { listComplete: true, identityOk: true, allRowsOff: allOff, rowCount: r.rows.length, freshState: r.state, ...(verifiedMixed ? {verifiedMixedAction:slot.actionId} : {}) };
+        const evidenceSummary = verifiedMixed ? `两次完整回读一致，${r.rows.length} 行仍有未开启计划` : `${r.rows.length} 行全量 switchChecked=false（当前全量 off），identity.ok=true，读取时间 ${new Date(this.nowFn()).toISOString()}`;
         const note = `旧 enable 目标（on）未达成：本轮新鲜完整回读全量 ${evidenceSummary}；以「已核验失败/未达成」终态安全结案（非 confirmed、不声明历史点击因果），同轮正常决策可创建新 enable`;
         const res = orch.settleUnknownEnableTargetNotAchieved(shopCfg.id, slot.actionId, {
           evidence,
@@ -3379,6 +3389,8 @@ class Monitor {
           }
         },
       };
+      const pending = this._flightStatus(shopCfg.id);
+      const start = this.nowFn();
       const work = this._readChengfangAdState(shopCfg, meta);
       let timer = null;
       let deadlineFired = false;
@@ -3471,6 +3483,15 @@ class Monitor {
           continue;
         }
       }
+      if (pending.flightId && result?.inventory && !result.error && result.identity?.ok === true) {
+        try {
+          const observed = this._flight.observe(shopCfg.id, {
+            id:pending.flightId, generation:pending.generation, start, end:this.nowFn(),
+            account:String(result.identity.pageAccountId || ''), ...result.inventory
+          });
+          if (observed) this._audit({kind:'enable-readback',shopId:shopCfg.id,observed});
+        } catch(e) { log.warn('开启回读登记失败：'+e.message); }
+      }
       let out = result;
       if (attempt > 0 && result && result.error) {
         out = {
@@ -3561,6 +3582,7 @@ class Monitor {
         return { state: mapAdStateFromSwitchRows([], { confirmedEmpty: true }), rows: [], identity: freshIdentity, balance, switchEvidence: null, planStatesByView };
       }
       const rows = [];
+      const inventory = {rows:[],totals:{}};
       const planStatesByView = {};
       let sawTab = false;
       let emptyEvidence = true;
@@ -3651,6 +3673,7 @@ class Monitor {
               seenIds.add(idKey);
               rowsInTab += 1;
               rows.push({ id: r.id, switchChecked: r.switchChecked });
+              inventory.rows.push({view:tab,id:idKey,switchChecked:r.switchChecked});
               const switchState = r.switchChecked === true ? 'on' : (r.switchChecked === false ? 'off' : 'unknown');
               counts[switchState] += 1;
             }
@@ -3688,6 +3711,7 @@ class Monitor {
             }
           }
           if (pag.hasNext === false) {
+            inventory.totals[tab] = totalHint;
             if (typeof totalHint === 'number' && rowsInTab !== totalHint) {
               return { state: 'unknown', error: { status: 'blocked', reason: `乘方「${tab}」末页已读行数 ${rowsInTab} 与 total ${totalHint} 不一致：清单不完整`, blocked: 'inventory' } };
             }
@@ -3721,7 +3745,7 @@ class Monitor {
         switchEvidence = { kind: 'unrecognized_switches', rowsTotal: rows.length, unrecognizedRows: badIdx.length, sampleRowIndexes: badIdx.slice(0, 5) };
       }
       // 透出本轮回读的页面身份（供账户映射自动建立使用；不改变既有状态语义）
-      return { state, rows, identity, balance, switchEvidence, planStatesByView };
+      return { state, rows, identity, balance, switchEvidence, planStatesByView, inventory };
     } catch (e) {
       const reason = e.reason || e.message;
       const isIdentity = /身份/.test(String(reason));
@@ -4080,7 +4104,7 @@ class Monitor {
         permit = this._flight?.permit(shopCfg.id,shopCfg.accountId,day,()=>!cycleToken?.aborted &&
           this._isShopActive(shopCfg.id) && this._thresholdCents(shopCfg)===threshold && !this._flightError,
           {source:enableSource,generation:guardState.generation,day,cost:fresh.cost.valueCents,
-            orders:fresh.orders.valueCount,threshold});
+            orders:fresh.orders.valueCount,threshold,actionId:this._switchOrchestrator?.peek?.(shopCfg.id)?.actionId});
         batch = await runner.executeChengfangEnableBatch({
           permit, shopCfg, cycleToken, trigger:{reason:reason || triggerLabel || 'enable'},
           pageOpener:opener, loginCfg, enableSource,

@@ -44,6 +44,8 @@ class EnableFlight {
   init(state={}) {
     fs.mkdirSync(path.dirname(this.file),{recursive:true});
     this.transaction(db=>{
+      db.exec(`CREATE TABLE IF NOT EXISTS enable_review (id TEXT PRIMARY KEY, finished INTEGER NOT NULL,
+        action TEXT, generation INTEGER, snapshot TEXT, checked INTEGER)`);
       db.exec('CREATE TABLE IF NOT EXISTS publish_review (shop TEXT PRIMARY KEY, token TEXT NOT NULL)');
       // Import once, including unresolved pre-upgrade actions. Never reset a newer fence.
       for (const [shop,days] of Object.entries(state.batches||{})) {
@@ -67,7 +69,7 @@ class EnableFlight {
     const pending=db.prepare("SELECT id,at,generation FROM flight WHERE shop=? AND status='pending'").get(shop);
     return { generation:fence?.generation||0, day:fence?.day||null, confirmed:!!fence?.confirmed,
       conflict:!!pending && !!fence && pending.generation<fence.generation,
-      pending:!!pending, since:pending?.at??null, held:!!fence && !fence.released && (!fence.confirmed || fence.day>=shanghaiDate(this.now())) };
+      pending:!!pending, flightId:pending?.id, since:pending?.at??null, held:!!fence && !fence.released && (!fence.confirmed || fence.day>=shanghaiDate(this.now())) };
   }
   status(shop) {
     check(fs.existsSync(this.marker) && fs.lstatSync(this.file).isFile(),'在途登记未初始化或已丢失');
@@ -91,6 +93,68 @@ class EnableFlight {
   }
   reviewed(shop,token) {
     this.transaction(db=>db.prepare('DELETE FROM publish_review WHERE shop=? AND token=?').run(shop,token));
+  }
+  // Only a returned executor may enter readback. A crash, missing journal
+  // or a single inventory observation never clears a dispatch.
+  observe(shop, {id,generation,start,end,account,rows,totals}) {
+    return this.transaction(db=>{
+      const f=db.prepare("SELECT * FROM flight WHERE shop=? AND status='pending' AND id=?").get(shop,id);
+      const review=db.prepare('SELECT * FROM enable_review WHERE id=?').get(id);
+      const fence=this.read(db,shop);
+      const now=this.now();
+      if (!f || !review || !account || f.account!==account || generation!==fence.generation ||
+          !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start<review.finished ||
+          start>end || end>now || shanghaiDate(start)!==shanghaiDate(end) ||
+          !Array.isArray(rows) || !rows.length) return false;
+      const counts={'全店托管':0,'商品自选':0};
+      const states=new Map();
+      for(const r of rows) {
+        if(!r || !Object.hasOwn(counts,r.view) || !r.id || typeof r.switchChecked!=='boolean') return false;
+        const key=r.view+':'+r.id;
+        if(states.has(key)) return false;
+        states.set(key,r.switchChecked);
+        counts[r.view]++;
+      }
+      if(Object.keys(counts).some(k=>counts[k]!==totals?.[k])) return false;
+      const sent=db.prepare("SELECT * FROM dispatch WHERE id=?").all(id);
+      if(!sent.length || sent.some(d=>d.at>review.finished || !states.has(d.view+':'+d.plan))) return false;
+      const on=rows.filter(r=>r.switchChecked).length;
+      const status=!on?'observed_off':on===rows.length?'observed_on':'observed_mixed';
+      // A later pause takes precedence. Never release its fence on readback.
+      if(fence.conflict && (on || !fence.confirmed)) return false;
+      const snapshot=JSON.stringify([...states].sort());
+      if(review.generation!==generation || review.snapshot!==snapshot ||
+          shanghaiDate(review.checked)!==shanghaiDate(start)) {
+        db.prepare('UPDATE enable_review SET generation=?,snapshot=?,checked=? WHERE id=?')
+          .run(generation,snapshot,end,id);
+        return false;
+      }
+      if(start-review.checked<120000) return false;
+      db.prepare('UPDATE flight SET status=? WHERE id=?').run(status,id);
+      if(status==='observed_on' && !fence.conflict) {
+        db.prepare(`INSERT INTO fence VALUES(?,1,?,1,1) ON CONFLICT(shop) DO UPDATE SET
+          generation=generation+1,released=1`).run(shop,f.day);
+      }
+      return status;
+    });
+  }
+  verifiedMixed(shop,actionId,rows,account) {
+    if (!actionId || !Array.isArray(rows)) return false;
+    return this.transaction(db=>{
+      const f=db.prepare('SELECT * FROM flight WHERE shop=? ORDER BY at DESC LIMIT 1').get(shop);
+      if(f?.status!=='observed_mixed' || !account || f.account!==String(account)) return false;
+      const r=db.prepare('SELECT * FROM enable_review WHERE id=?').get(f.id);
+      if(r?.action!==actionId || this.read(db,shop).generation!==r.generation) return false;
+      // Publishing may append new IDs after settlement. Every previously
+      // observed ID and switch must still match in the fresh inventory.
+      const live=new Map();
+      for(const x of rows) {
+        if(!x?.id || !['全店托管','商品自选'].includes(x.view) || typeof x.switchChecked!=='boolean') return false;
+        live.set(x.view+':'+x.id,x.switchChecked);
+      }
+      const prior=JSON.parse(r.snapshot);
+      return live.size===rows.length && prior.length>0 && prior.every(([k,v])=>live.get(k)===v);
+    });
   }
   pause(shop) {
     return this.transaction(db=>{
@@ -163,7 +227,11 @@ class EnableFlight {
               generation=generation+1,released=1`).run(shop,day);
             return true;
           });
-        } finally {closed=true;}
+        } finally {
+          closed=true;
+          if(started) this.transaction(db=>db.prepare(`INSERT OR IGNORE INTO enable_review(id,finished,action)
+            SELECT id,?,? FROM flight WHERE id=? AND status='pending'`).run(this.now(),proof.actionId||null,id));
+        }
       }
     };
     permits.add(permit);

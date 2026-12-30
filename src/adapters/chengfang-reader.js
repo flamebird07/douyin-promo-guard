@@ -3085,7 +3085,7 @@ function createChengfangController(p) {
       const [pagination, data] = await Promise.all([
         page.evaluate(collectChengfangPaginationInPage), page.evaluate(collectChengfangRowsInPage),
       ]);
-      return { pagination, rows: data.rows };
+      return { pagination, rows: data.rows, data };
     },
     first: page => page.evaluate(clickChengfangFirstPageInPage),
     next: page => page.evaluate(clickChengfangNextPageInPage),
@@ -3133,6 +3133,10 @@ function createChengfangController(p) {
 
     /** 读取指定子标签视图（含行与分页）。 */
     async readView({ page, tab }) {
+      if (tab === '商品自选') {
+        const snapshot = await pager.current(page);
+        if (snapshot) return { tab, rows: snapshot.data, pagination: snapshot.pagination };
+      }
       const rows = await page.evaluate(collectChengfangRowsInPage).catch((e) => ({ error: String(e) }));
       const pagination = await page.evaluate(collectChengfangPaginationInPage).catch(() => null);
       return { tab, rows, pagination };

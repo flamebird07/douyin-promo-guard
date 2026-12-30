@@ -56,3 +56,18 @@ test('计划分页：翻页之前行顺序改变时停止，避免漏计划', as
   view.rows.reverse();
   await assert.rejects(pager.advance(page), /排序发生变化/);
 });
+
+test('批量后分页标志暂时消失，只等同一页重新稳定，不点击', async () => {
+  let missing=0,reads=0;
+  const page={};
+  const pager=createPlanPager({sleep:async()=>{},read:async()=>{
+    reads++;
+    const v=snapshot(1);
+    if(missing>0){missing--;v.pagination.hasNext=null;}
+    return v;
+  }});
+  await pager.start(page,'商品自选');
+  reads=0;missing=3;
+  assert.equal((await pager.current(page)).pagination.hasNext,true);
+  assert.equal(reads,5);
+});

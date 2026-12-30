@@ -8,11 +8,12 @@ const isHundred = size => /^100(?:条\/页)?$/.test(String(size).replace(/\s/g, 
 // while waiting; never click again on an unconfirmed transition.
 function createPlanPager({ read, first, next, resize, sleep, timeoutMs = 10000 }) {
   const history = new WeakMap();
-  async function stable(page, expected, total, excluded = new Set()) {
+  async function stable(page, expected, total, excluded = new Set(), capture = false) {
     const deadline = Date.now() + timeoutMs;
     let last, metrics;
     do {
-      const { pagination: p, rows } = await read(page);
+      const snapshot = await read(page);
+      const { pagination: p, rows } = snapshot;
       const ids = rows?.map(r => String(r.id ?? ''));
       const n = Number(p?.activePage);
       const offset = (n - 1) * PAGE_SIZE;
@@ -25,7 +26,7 @@ function createPlanPager({ read, first, next, resize, sleep, timeoutMs = 10000 }
         && ids?.length === Math.min(PAGE_SIZE, p.total - offset)
         && new Set(ids).size === ids.length && ids.every(id => id && !excluded.has(id));
       const key = valid ? JSON.stringify([n, p.total, ids]) : null;
-      if (key && key === last) return { ...p, ids };
+      if (key && key === last) return capture ? snapshot : { ...p, ids };
       last = key;
       await sleep(160);
     } while (Date.now() < deadline);
@@ -81,7 +82,14 @@ function createPlanPager({ read, first, next, resize, sleep, timeoutMs = 10000 }
     history.set(page, { seen, total: from.total, page: n + 1, ids: to.ids });
     return { clicked: true };
   }
-  return { start, advance };
+  // A submit can briefly unmount pagination after start/advance returned.
+  // Recheck the same page without clicking or inferring an end of list.
+  async function current(page) {
+    const prev = history.get(page);
+    if (!prev) return null;
+    return stable(page, prev.page, prev.total, prev.seen, true);
+  }
+  return { start, advance, current };
 }
 
 module.exports = { createPlanPager, isHundred, PAGE_SIZE };

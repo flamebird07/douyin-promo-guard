@@ -84,4 +84,16 @@ test('unknown overlay permits only exact transient inventory failure, never auth
   assert.equal(retry('auth',reason),false);
   assert.equal(retry('inventory',reason+'；人工检查'),false);
   assert.equal(retry('inventory',reason.replace(':1',':2')),false);
+  assert.equal(retry('inventory',reason.replace(':1',':3')),true);
+  assert.equal(retry('auth',reason.replace(':1',':3')),false);
+  assert.equal(retry('inventory',reason.replace(':1',':3')+'；人工检查'),false);
+});
+
+test('分页不稳定只允许重新读取，不匹配复合错误、身份或登录错误',()=>{
+ const reason='计划分页核验失败：第 2 页，每页 100 条、总数、行数或计划 ID 未稳定，停止本次操作';
+ const retry=(blocked,msg=reason)=>Monitor.prototype._isTransientReadError({status:'blocked',blocked,reason:msg});
+ assert.equal(retry('inventory'),true);
+ assert.equal(retry('identity'),false);
+ assert.equal(retry('auth'),false);
+ assert.equal(retry('inventory',reason+'；其他错误'),false);
 });

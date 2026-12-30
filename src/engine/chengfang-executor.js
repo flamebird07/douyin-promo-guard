@@ -428,7 +428,17 @@ async function readTargetRows(controller, page, tab, targetIds, forRetry = false
   const refreshed = await controller.refreshView?.({ page, tab });
   if (refreshed?.warning) throw new Error(refreshed.warning);
   if (!refreshed?.refreshed) await controller.preparePlanList?.({ page, tab });
-  return scanPlanRows(controller, page, tab, targetIds, forRetry);
+  let view = await scanPlanRows(controller, page, tab, targetIds, forRetry);
+  if (refreshed?.planListReady && tab === '商品自选' && targetIds.length && view &&
+      !view.rows.some(row=>targetIds.includes(row.id))) {
+    // A remount can briefly return an empty table, even after a successful
+    // tab switch. Repeat only navigation and reading, never the batch action.
+    const again = await controller.refreshView({page,tab});
+    if (!again?.planListReady || again.warning) throw new Error('商品自选复核未就绪');
+    view = await scanPlanRows(controller, page, tab, targetIds, forRetry);
+    if (!view?.rows.some(row=>targetIds.includes(row.id))) throw new Error('商品自选复核仍缺少全部目标');
+  }
+  return view;
 }
 
 async function confirmManagedTarget(controller, page, target) {
@@ -1341,7 +1351,16 @@ async function executeChengfangEnable(p) {
     }
 
     // ── 3. 全量回读验证（完整当前范围）──────────────────────────
-    const verifyOk = await verifyAllEnabled({ controller, page, result });
+    let verifyOk = await verifyAllEnabled({ controller, page, result });
+    // A freshly mounted tab can transiently report zero rows. Re-scan only,
+    // never replay the action, and retain the original set of target IDs.
+    if (!verifyOk && result.finalVerify?.missing?.length && controller.preparePlanList &&
+        controller.refreshView && !stopRequested()) {
+      const fresh = await controller.verifyIdentity({page, shopCfg});
+      if (fresh?.ok && fresh.pageAccountId && fresh.pageAccountId === identity.pageAccountId) {
+        verifyOk = await verifyAllEnabled({ controller, page, result });
+      }
+    }
     result.allEnabledConfirmed = verifyOk;
     result.confirmReason = verifyOk
       ? `乘方全部已开启：全店托管 ${tuoguanCount(result)} 个目标 + 商品自选 ${zixuanCount(result)} 个目标，完整当前清单回读均确认开启侧`

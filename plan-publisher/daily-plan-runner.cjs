@@ -323,10 +323,12 @@ function createDailyRunner(o = {}) {
   // never a second fee-ratio formula inside the publisher.
   function pauseCheck(id, name) {
     if (!flight || !id) return undefined;
-    return frozen => require('./single-plan-pause.cjs').checkGuard({
+    const check = frozen => require('./single-plan-pause.cjs').checkGuard({
       id:String(id), name, frozen, flight, currentShopProvider, adapterRoot,
       today:()=>schedulerModule.shanghaiParts((opts.nowMs || Date.now)()).date,
     });
+    if (flight.beginReceipt) check.beginReceipt=(day,plan)=>flight.beginReceipt(String(id),day,plan);
+    return check;
   }
   const liveShops = () => {
     const c = readFresh();

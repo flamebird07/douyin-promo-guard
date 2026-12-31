@@ -3876,7 +3876,13 @@ class Monitor {
     });
     const targetState = action === 'enable' ? 'on' : 'off';
     if(action==='pause' && this._flight && this.config.monitor.chengfang.pauseEnabled===true) {
-      try { opts.fence=this._flight.pause(shopCfg.id); }
+      try {
+        opts.fence=this._flight.pause(shopCfg.id,{repairPause:opts.repairPause===true});
+        if (opts.fence===null) {
+          this._audit({kind:'post-publish',shopId:shopCfg.id,status:'receipt-pause-running'});
+          return {status:'skipped',zeroClick:true,reason:'新计划正在单份暂停，完成后复核'};
+        }
+      }
       catch(e) { this._flightError='暂停保护登记异常，禁止开启：'+e.message; }
     }
     const settled = await this._switchOrchestrator.runSwitchAction({

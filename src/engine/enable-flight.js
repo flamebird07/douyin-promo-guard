@@ -156,9 +156,31 @@ class EnableFlight {
       return live.size===rows.length && prior.length>0 && prior.every(([k,v])=>live.get(k)===v);
     });
   }
-  pause(shop) {
+  // Only a same-day repair can yield. A fresh pause always invalidates enables.
+  beginReceipt(shop,day,plan) {
+    const token=randomUUID();
+    this.transaction(db=>{
+      db.exec('CREATE TABLE IF NOT EXISTS receipt_pause(shop TEXT PRIMARY KEY, day TEXT, plan TEXT, token TEXT, pid INTEGER, at INTEGER)');
+      db.prepare('INSERT OR REPLACE INTO receipt_pause VALUES(?,?,?,?,?,?)').run(shop,day,plan,token,process.pid,this.now());
+    });
+    return ()=>this.transaction(db=>db.prepare('DELETE FROM receipt_pause WHERE shop=? AND token=?').run(shop,token));
+  }
+  pause(shop,{repairPause=false}={}) {
     return this.transaction(db=>{
       const day=shanghaiDate(this.now());
+      if (repairPause && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='receipt_pause'").get()) {
+        const r=db.prepare('SELECT pid,at FROM receipt_pause WHERE shop=? AND day=?').get(shop,day);
+        const s=this.read(db,shop);
+        if (r && s.held && s.confirmed && !s.pending && s.day===day &&
+            this.now()>=r.at && this.now()-r.at<90000) {
+          let alive=false;
+          try { process.kill(r.pid,0); alive=true; } catch {}
+          if (alive) {
+            db.prepare('INSERT OR REPLACE INTO publish_review VALUES(?,?)').run(shop,randomUUID());
+            return null;
+          }
+        }
+      }
       db.prepare(`INSERT INTO fence VALUES(?,1,?,0,0) ON CONFLICT(shop) DO UPDATE SET
         generation=generation+1,day=excluded.day,confirmed=0,released=0`).run(shop,day);
       return this.read(db,shop).generation;

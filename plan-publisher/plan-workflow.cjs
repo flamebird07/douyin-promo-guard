@@ -292,6 +292,7 @@ function loadDayState(file, businessDate) {
       attempted: Array.isArray(p.attempted) ? p.attempted.map(String) : [],
       autoPullExcluded: Array.isArray(p.autoPullExcluded) ? p.autoPullExcluded.map(String) : [],
       catalogFallbackToAll: p.catalogFallbackToAll === true,
+      ...(p.catalogRemaining ? {catalogRemaining:p.catalogRemaining} : {}),
       cursor: p.cursor && typeof p.cursor === 'object'
         ? { category: CATEGORY_TAB_ORDER.includes(p.cursor.category) ? p.cursor.category : CATEGORY_TAB_ORDER[0], page: Number.isInteger(p.cursor.page) && p.cursor.page >= 1 ? p.cursor.page : 1, seenProductIds: Array.isArray(p.cursor.seenProductIds) ? p.cursor.seenProductIds.map(String) : [] }
         : { category: CATEGORY_TAB_ORDER.includes(p.category) ? p.category : CATEGORY_TAB_ORDER[0], page: Number.isInteger(p.page) && p.page >= 1 ? p.page : 1, seenProductIds: [] },

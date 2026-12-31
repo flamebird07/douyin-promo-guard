@@ -151,7 +151,7 @@ function lateGuidePagerHost(cfg = {}) {
   const dayState = { lastSelected: [], attempted: [], cursor: { category: cat, page: cfg.cursorPage || 1, seenProductIds: [] } };
   const driver = rp.createRealDrivers({
     page: pageObj, managerPage: {}, context: {}, dayState, productsPerPlan: cfg.productsPerPlan, onCatalogEnd: cfg.onCatalogEnd, persist: async () => {},
-    publishedIds: new Set(), attemptedSet: new Set(), hints: {}, accountId: acct,
+    publishedIds: new Set(cfg.publishedIds || []), attemptedSet: new Set(cfg.attempted || []), hints: {}, accountId: acct,
     opened: {}, projectRoot: cfg.projectRoot || __dirname, planNumber: 1, runId: 'offline', nativeScrollTimeoutMs: cfg.timeoutMs || 1500,
     saveCookies: async () => { cookieSaves++; return guide === 'saveFail' ? { status: 'failed', reason: 'offline-stub-write-failed' } : { status: 'saved', count: 3, bytes: 128, domains: 1, conflict: false }; },
     persistFlags: async () => { flagSaves++; return { saved: true, count: 0 }; },
@@ -627,4 +627,65 @@ test('弹窗只有账户 ID 时拒绝猜测商品，不取消或提交',async()=
   await assert.rejects(h.run(),/auto-pull-ids-unknown/);
   assert.deepEqual(h.deselected,[]);
   assert.equal(h.state().submitClicks,0);
+});
+
+test('last page with untried selectable cards does not schedule tomorrow off', async () => {
+  const pages=[];
+  const page2Ids=Array.from({length:16},(_,i)=>'384581162524855'+String(2000+i));
+  const h=lateGuidePagerHost({page2Ids,onCatalogEnd:n=>pages.push(n)});
+  const result=await h.run();
+  assert.equal(result.selectedIds.length,30);
+  assert.deepEqual(pages,[]);
+});
+
+test('a forward repair reaching the boundary cannot discard an earlier page gap',async()=>{
+  const pages=[];
+  const h=lateGuidePagerHost({cursorPage:2,openPage:2,onCatalogEnd:n=>pages.push(n)});
+  h.dayState.catalogRemaining={1:['3845811625248551000']};
+  const r=await h.driver.browseProducts({selectedIds:[],needed:30,categories:['全部'],requireNextPage:true,onProgress:async()=>{}});
+  assert.equal(r.lastPageReached,true);
+  assert.deepEqual(pages,[]);
+});
+
+test('a fresh draft resumes skipped cards from a saved earlier page and deduplicates the day',async t=>{
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'coverage-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const file=path.join(root,'state.json'),date='2026-12-31';
+  const day=wf.newDayState(date);
+  const first=lateGuidePagerHost({productsPerPlan:10});
+  const initial=await first.run();
+  assert.equal(initial.selectedIds.length,10);
+  day.catalogRemaining=first.dayState.catalogRemaining;
+  assert.ok(day.catalogRemaining[1].includes('3845811625248551010'));
+  wf.persistDayState(file,day);
+  const h=lateGuidePagerHost({cursorPage:2,productsPerPlan:10,publishedIds:initial.selectedIds});
+  h.dayState.catalogRemaining=wf.loadDayState(file,date).catalogRemaining;
+  assert.equal(wf.loadDayState(file,'2027-01-01').catalogRemaining,undefined);
+  const r=await h.run();
+  assert.equal(r.ok,true);
+  assert.equal(r.selectedIds[0],'3845811625248551010');
+  assert.ok(r.selectedIds.every(id=>!initial.selectedIds.includes(id)));
+  assert.equal(h.dayState.cursor.page,1);
+});
+
+test('only a disabled product or checkbox blocks selection, not an unrelated disabled button',async t=>{
+  const browser=await require('playwright').chromium.launch({headless:true});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  const item='3845811625248551001';
+  const tabs=['全部','店铺新品','破圈尖货','搜索趋势'].map(x=>'<span class="ovui-tabs__tab">'+x+'</span>').join('');
+  for(const [attr,control,disabled] of [
+    ['','<input type="checkbox"><button disabled>预览</button>',false],
+    ['aria-disabled="true"','<input type="checkbox">',true],
+    ['','<label aria-disabled="true"><input type="checkbox"></label>',true],
+    ['','<input disabled type="checkbox">',true],
+    ['','<input type="checkbox"><input type="checkbox">',true],
+  ]){
+    await page.setContent('<div role="dialog">'+tabs+'已选 0/10<div class="card-container" '+attr+'>ID：'+item+control+'</div><button>下一步</button></div>');
+    const snap=await page.evaluate(rp.drawerSnapshotInPage);
+    assert.equal(snap.cards[0].disabled,disabled);
+    if(disabled)await assert.rejects(page.evaluate(rp.selectNativeCardInPage,item));
+    else await page.evaluate(rp.selectNativeCardInPage,item);
+    assert.equal(await page.locator('input:checked').count(),disabled?0:1);
+  }
 });

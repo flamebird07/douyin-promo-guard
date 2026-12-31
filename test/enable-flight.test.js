@@ -143,3 +143,41 @@ test('新暂停使旧证据失效，二次全关核验仍保留暂停',t=>{
   assert.equal(read(g),'observed_off');assert.equal(f.status('a').held,true);
   assert.throws(()=>f.permit('a','1',shanghaiDate(time),()=>true));
 });
+test('单份暂停期间只推迟同日同店修复并登记复查，正常暂停仍优先',t=>{
+  const {f,open,next}=fixture(t), other=open();
+  f.confirmPause('a',f.pause('a'));
+  const release=f.beginReceipt('a',f.status('a').day,'123456789012');
+  assert.equal(other.pause('a',{repairPause:true}),null);
+  assert.equal(other.status('a').generation,1);
+  assert.equal(other.reviews()[0].shop,'a');
+  assert.equal(other.pause('b',{repairPause:true}),1);
+  assert.equal(other.pause('a'),2);
+  f.confirmPause('a',2);
+  release();
+  assert.equal(other.pause('a',{repairPause:true}),3);
+  f.confirmPause('a',3);
+  f.beginReceipt('a',f.status('a').day,'123456789013');
+  next();
+  assert.equal(other.pause('a',{repairPause:true}),4);
+});
+test('从回执首读到点击复核均持有登记，超时和失败可继续巡查', async t=>{
+  const {f,open}=fixture(t), patrol=open();
+  const {handleReceipt}=require('../plan-publisher/single-plan-pause.cjs');
+  f.confirmPause('a',f.pause('a'));
+  const day=f.status('a').day;
+  const seen=[];
+  const check=async()=>{
+    seen.push(patrol.pause('a',{repairPause:true}));
+    return async()=>seen.push(patrol.pause('a',{repairPause:true}));
+  };
+  check.beginReceipt=(day,id)=>f.beginReceipt('a',day,id);
+  const result=await handleReceipt({check,frozen:{businessDate:day},planId:'123456789012',
+    drivers:{pauseReceipt:async({allowed})=>{await allowed();throw Error('readback');}}});
+  assert.deepEqual(seen,[null,null]);
+  assert.equal(result.confirmed,false);
+  assert.equal(patrol.pause('a',{repairPause:true}),2);
+  f.confirmPause('a',2);
+  f.beginReceipt('a',day,'123456789013');
+  f.transaction(db=>db.exec('UPDATE receipt_pause SET at=at-91000'));
+  assert.equal(patrol.pause('a',{repairPause:true}),3);
+});

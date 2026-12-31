@@ -54,11 +54,14 @@ async function pauseReceipt({page, controller, readRows, planId, planName, accou
 async function handleReceipt({check,drivers,planId,frozen}) {
   if (!check) return null;
   try {
+    const release=check.beginReceipt?.(frozen.businessDate,planId);
+    try {
     const allowed=await check(frozen);
     if (!allowed) return null;
     const status=await drivers.pauseReceipt({planId,planName:frozen.planName,accountId:frozen.accountId,allowed});
     requireFact(['paused','already-paused'].includes(status),'pause-unverified');
     return {planId,status,confirmed:true,at:new Date().toISOString()};
+    } finally { release?.(); }
   } catch (error) {
     return {planId,status:'pending',confirmed:false,reason:String(error.message).slice(0,180),at:new Date().toISOString()};
   }

@@ -2125,7 +2125,11 @@ function drawerSnapshotInPage(request) {
     const text = txt(card);
     const m = text.match(/ID\s*[:：]\s*(\d{15,20})/);
     const checks = [...card.querySelectorAll('input[type="checkbox"]')];
-    return { id: m ? m[1] : null, text: text.slice(0, 1200), disabled: card.getAttribute('aria-disabled') === 'true' || !!card.querySelector('.card-product-item--disabled,[aria-disabled="true"],[disabled]'), checkboxCount: checks.length, checked: checks.length === 1 ? checks[0].checked === true : null };
+    // An unrelated disabled button (e.g. preview) does not disable selection.
+    const disabled = checks.length !== 1 || !!card.querySelector('.card-product-item--disabled')
+      || !!checks[0].closest('.card-product-item--disabled,[aria-disabled="true"],[disabled]')
+      || [...checks[0].labels || []].some(l => l.matches('[aria-disabled="true"],[disabled]'));
+    return { id: m ? m[1] : null, text: text.slice(0, 1200), disabled, checkboxCount: checks.length, checked: checks.length === 1 ? checks[0].checked === true : null };
   });
   const footer = root.innerText.match(/已选\s*(\d+)\s*\/\s*(\d{1,2})/);
   if (request?.emptyPickerCancelTarget === true) {
@@ -2614,10 +2618,12 @@ function selectNativeCardInPage(productId) {
   });
   if (cards.length !== 1) throw new Error('product-card-not-unique:' + productId);
   const card = cards[0];
-  if (card.getAttribute('aria-disabled') === 'true' || card.querySelector('.card-product-item--disabled,[aria-disabled="true"],[disabled]')) throw new Error('product-card-disabled:' + productId);
+  if (card.querySelector('.card-product-item--disabled')) throw new Error('product-card-disabled:' + productId);
   const inputs = [...card.querySelectorAll('input[type="checkbox"]')];
   if (inputs.length !== 1 || inputs[0].disabled) throw new Error('native-product-checkbox-not-unique:' + productId);
   const input = inputs[0];
+  if (input.closest('.card-product-item--disabled,[aria-disabled="true"],[disabled]')
+    || [...input.labels || []].some(l => l.matches('[aria-disabled="true"],[disabled]'))) throw new Error('product-card-disabled:' + productId);
   if (input.checked === true) return { id: String(productId), clicked: false, checkedNow: true, alreadyChecked: true };
   const labels = [...card.querySelectorAll('label')].filter(visible).filter(l => l.contains(input));
   if (labels.length === 1) labels[0].click(); else input.click();
@@ -5860,10 +5866,18 @@ function createRealDrivers(ctx) {
     selectedPositions.clear();
     pickerRunContext={baseSelectedCount,expectedCapacity,retryScanIds:reusePriorAttempts?attemptedInDraft:null};
     dayState.lastSelected=selectedIds.slice();
-    let lastPageReached=false;
-    const noteCatalogEnd=pageNumber=>{
-      if (!lastPageReached && ctx.onCatalogEnd) ctx.onCatalogEnd(pageNumber);
-      lastPageReached=true;
+    // Reaching the final page is a navigation fact. A forward-only repair
+    // can leave eligible cards on previous pages. Remember those for the
+    // next fresh draft; never treat a page visit as an attempt on every ID.
+    let lastPageReached=false, endPage=null;
+    const noteCatalogEnd=pageNumber=>{lastPageReached=true;endPage=pageNumber;};
+    const remaining=dayState.catalogRemaining ||= {};
+    const untried=id=>!attemptedSet.has(id)&&!publishedIds.has(id)
+      &&!autoPullExcluded.has(id)&&!selectedIds.includes(id);
+    const unfinishedPages=()=>Object.entries(remaining)
+      .filter(([,ids])=>ids.some(untried)).map(([n])=>Number(n));
+    const confirmCatalogEnd=()=>{
+      if(lastPageReached && ctx.onCatalogEnd && !unfinishedPages().length)ctx.onCatalogEnd(endPage);
     };
     let nativeForwardObserved=false;
     let cat=dayState.cursor&&ordered.includes(dayState.cursor.category)?dayState.cursor.category:ordered[0];
@@ -5885,17 +5899,26 @@ function createRealDrivers(ctx) {
     if(!isNativeScrollCategory(cat)&&dayState.cursor&&Number.isInteger(dayState.cursor.page)&&dayState.cursor.page>1) {
       // A reopened All picker can retain its last page. Use the observed
       // position only inside the already recorded range; never skip new pages.
+      const savedPage=dayState.cursor.page;
+      const resumePage=cat==='全部' && !input.requireNextPage && !baseSelectedCount && !input.wholeBatchCursor
+        ? Math.min(savedPage,...unfinishedPages()) : savedPage;
       const pagination=(await observe())?.pagination;
       if(pagination?.modalPresent===true && pagination.inProductModal===true
         && Number.isInteger(pagination.currentPage) && pagination.currentPage>1){
         pageNo=pagination.currentPage;
         await settleProductPage({cat,native:false,pageNo,selectedIds,baseSelectedCount});
-        while(pageNo>dayState.cursor.page){
+        while(pageNo>resumePage){
           assertPreparationDay();
           pageNo=await stepAllNumericPrev({selectedIds,baseSelectedCount},pageNo);
         }
       }
-      while(pageNo<dayState.cursor.page){const restored=await changePage({cat,native:isNativeScrollCategory(cat),selectedIds,baseSelectedCount,expectedCapacity});if(!restored.confirmed||restored.observedPage!==pageNo+1)throw new Error('cursor-restore-page-unconfirmed');pageNo=restored.observedPage;}
+      while(pageNo<resumePage){const restored=await changePage({cat,native:isNativeScrollCategory(cat),selectedIds,baseSelectedCount,expectedCapacity});if(!restored.confirmed||restored.observedPage!==pageNo+1)throw new Error('cursor-restore-page-unconfirmed');pageNo=restored.observedPage;}
+      if(resumePage<savedPage){
+        await settleProductPage({cat,native:false,pageNo:resumePage,selectedIds,baseSelectedCount});
+        dayState.cursor={...dayState.cursor,page:resumePage};
+        dayState.page=resumePage;
+        await persist(dayState);
+      }
     }
     // A repair round must really BROWSE FROM THE NEXT PAGE, not just carry a flag: when the
     // caller requires forward progress on the SAME numeric category, the first page this run
@@ -5948,6 +5971,13 @@ function createRealDrivers(ctx) {
             expectedCapacity:snap.remainingCapacity,selectedIds,accountId,
           });
           if (knownEnd || (pager?.ok && pager.nextDisabled===true)) noteCatalogEnd(pageNo);
+        }
+        if(cat==='全部' && !native){
+          // Replace stale candidates with this page's live eligibility.
+          remaining[pageNo]=snap.cards.filter(card=>{
+            const parsed=wf.parseProductCard(card);
+            return parsed.selectable && !parsed.reviewFailed && untried(String(card.id));
+          }).map(card=>String(card.id));
         }
         const cardIds=snap.cards.map(c=>c.id).filter(Boolean);
         if(native&&settledPage.empty)break;
@@ -6022,7 +6052,10 @@ function createRealDrivers(ctx) {
         if(latest.cards.filter(c=>c.checked===true&&c.id).some(c=>!selectedIds.includes(String(c.id))))throw new Error('picker-visible-selection-drift');
         if(selectedIds.length>=productsPerPlan){
           const submit=await commitPicker({baseSelectedCount,expectedCapacity});
-          if(submit&&submit.submitted===true)return {ok:true,selectedIds:selectedIds.slice(0,productsPerPlan),hints,attempted:[...attemptedSet],cursor:dayState.cursor,nativeForwardObserved};
+          if(submit&&submit.submitted===true){
+            confirmCatalogEnd();
+            return {ok:true,selectedIds:selectedIds.slice(0,productsPerPlan),hints,attempted:[...attemptedSet],cursor:dayState.cursor,nativeForwardObserved};
+          }
           const cancelled=new Set((submit&&submit.productIds||[]).map(String));
           if(!submit||submit.autoPullCancelled!==true||!cancelled.size||[...cancelled].some(id=>!selectedIds.includes(id)))throw new Error('picker-submit-result-unknown');
           selectedIds=selectedIds.filter(id=>!cancelled.has(id));
@@ -6094,6 +6127,7 @@ function createRealDrivers(ctx) {
       const previousCount=selectedIds.length;
       const submitted=await commitPicker({baseSelectedCount,expectedCapacity:previousCount-baseSelectedCount,allowPartial:true});
       if(submitted.submitted===true){
+        confirmCatalogEnd();
         return {ok:true,catalogExhaustedPartial:true,lastPageReached:true,selectedIds,hints,attempted:[...attemptedSet],cursor:dayState.cursor,nativeForwardObserved};
       }
       selectedIds=dayState.lastSelected.slice();
@@ -6106,6 +6140,7 @@ function createRealDrivers(ctx) {
     if(selectedIds.length<20&&lastPageReached!==true){
       return {ok:false,reason:'below-20-last-page-not-reached',lastPageReached:false,selectedIds,hints,attempted:[...attemptedSet],cursor:dayState.cursor};
     }
+    confirmCatalogEnd();
     return {ok:false,reason:'catalog-exhausted-or-safe-pagination-boundary',lastPageReached,selectedIds,hints,attempted:[...attemptedSet],cursor:dayState.cursor};
     } finally { pickerRunContext=null;selectedPositions.clear();transport.detach(); }
   }

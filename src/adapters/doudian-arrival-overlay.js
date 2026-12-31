@@ -149,7 +149,12 @@ function handleArrivalOverlayInPage(args) {
   }
   const root = vis[0];
   out.rootText = norm(root.textContent).slice(0, 160);
-  const hits = (args.dangerWords || []).filter((w) => out.rootText.indexOf(norm(w)) >= 0);
+  // Verified shipping reminder. Only the full copy, including both labels,
+  // may contain this informational mention of refunds.
+  const fullText = norm(root.textContent);
+  const reminder = /^同行已抢先发货！1月2日前及时完成打包发货，减少发货前退款，留住更多订单，成交额至高翻2倍！立即发货我知道了(?:[0-9]s)?$/.test(fullText);
+  const hits = (args.dangerWords || []).filter((w) =>
+    !(reminder && w === '退款') && fullText.includes(norm(w)));
   if (hits.length > 0) {
     out.status = 'danger_content';
     out.dangerWords = hits;
